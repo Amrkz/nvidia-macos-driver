@@ -10,7 +10,7 @@ the idle nubs). nvfbbootretry=0 turns it off. The policy is compiled from nvrm-f
 import pathlib, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 src = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
-for need in ['PE_parse_boot_argn("nvfbbootretry"', 'gNDpy == 0 && gBootRetry < kNvrmBootRetries', 'nvrmBootRetryDelayMs(gBootRetry++)', 'if (gNDpy == 0 && n > 0)']:
+for need in ['PE_parse_boot_argn("nvfbbootretry"', 'nvrmDisplaysFound() == 0 && gBootRetry < kNvrmBootRetries', 'nvrmBootRetryDelayMs(gBootRetry++)', 'if (gNDpy == 0 && n > 0)']:
     assert need in src, need
 assert src.index('static unsigned gBootRetry') < src.index('gBootRetry = off ?'), 'declared after use'
 fixture = r'''

@@ -568,6 +568,13 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IOMemoryMap *fPxMap = nullptr;
     bool proxyFind();
     bool proxyMap();
+    // nvfbigpu=2 (auto): the proxy hands the desktop to a display on this GPU and takes it back (nvrm_proxy_next). While
+    // another display has the desktop the proxy is disconnected (fDpyLost) and its scanout query answers "not ready", so
+    // the accelerator copies nothing into the panel.
+    static void proxyEvent(enum nvrm_proxy_event e);
+    static void proxyFire(thread_call_param_t, thread_call_param_t);
+    static bool proxyIntelFbSeen(void *, void *, IOService *service, IONotifier *);
+    static unsigned rtxLitCount();
     bool fInternal = false;     // NVKMS static display info: laptop panel (eDP/LVDS)
     // Variable refresh rate (boot-arg nvfbvrr=1): the display supports it, WindowServer asked for it, and the vertical range
     // the EDID gives. fVrrOn follows the last kIOFBVariableRefreshRate set and is carried by every full mode set.
@@ -963,6 +970,18 @@ static NvKmsKapiDisplay gBootDpy = 0;
 static struct NvKmsKapiDisplayMode gBootMode;
 static NvU32 gHeadsTaken;
 static unsigned gBootRetry = kNvrmBootRetries;   // boot-time "nothing connected" retries done; kNvrmBootRetries = none left
+// Integrated-GPU panel proxy, this boot (nvrm_igpu_proxy.h). gProxySlot: gDpy[0] is the proxy's placeholder (handle 0, not
+// connected), so a display found later starts on index 1 (nvrm_proxy_first_index). gProxyFB holds a reference.
+static enum nvrm_proxy_mode gProxyMode = NVRM_PROXY_MODE_OFF;
+static enum nvrm_proxy_state gProxyState = NVRM_PXS_NONE;
+static bool gProxySlot = false;
+static class NVRMNVDAFramebuffer *gProxyFB = nullptr;
+static thread_call_t gProxyCall = nullptr;
+static IONotifier *gProxyNotifier = nullptr;
+static volatile SInt32 gProxyIntelFb = 0;   // an Intel framebuffer published (set by the notifier, acted on by proxyFire)
+static unsigned gProxySettleMs = 10000;
+// Displays this GPU really has in the table (the proxy's slot is not one)
+static int nvrmDisplaysFound() { return gNDpy - (gProxySlot ? 1 : 0); }
 static NvU32 gNumHeads;
 // Flip-cache allocation epoch. The cache is keyed by the NvKmsKapiMemory pointer, and a buffer allocated after a free can
 // land at the freed one's address; a cache hit then scanned out the old surface over freed memory, and after a refresh or
@@ -1395,11 +1414,23 @@ bool NVRMNVDAFramebuffer::kapiInit()
     // The boot enumeration is done: remember its size. Any framebuffer that starts later (a display plugged in after
     // boot) has fIndex >= gNDpyBoot, which is how it knows it is the new one.
     if (gNDpyBoot < 0) gNDpyBoot = gNDpy;
-    if (gNDpy <= 0 && fIndex == 0 && proxyFind()) {
-        fProxy = true; fCurId = kModeId; fBootConsole = true;
-        FBLOG("fb0: no NVIDIA display; PROXY for the integrated GPU's panel %ux%u pitch %u: the NVIDIA GPU renders and "
-              "frames are copied to the panel's framebuffer", fPxW, fPxH, fPxPitch);
-        return true;
+    if (fIndex == 0 && (gNDpy <= 0 || gProxySlot)) {
+        if (proxyFind()) {
+            fProxy = true; fCurId = kModeId; fBootConsole = true;
+            FBLOG("fb0: no NVIDIA display; PROXY for the integrated GPU's panel %ux%u pitch %u: the NVIDIA GPU renders and "
+                  "frames are copied to the panel's framebuffer", fPxW, fPxH, fPxPitch);
+            // Index 0 is this framebuffer's: keep it as a slot so a display plugged into this GPU later lands on index 1
+            // and its idle nub can start (hotplugFire). The slot has handle 0 and is never connected.
+            if (!gProxySlot) {
+                nvu_zero(&gDpy[0], sizeof gDpy[0]);
+                gNDpy = nvrm_proxy_first_index(1); gNDpyBoot = gNDpy; gProxySlot = true;
+            }
+            return true;
+        }
+        if (gProxySlot) {   // the proxy started on this index earlier this boot and stopped; the slot is not a display
+            FBLOG("fb0: index 0 is the proxy's slot and the proxy did not start again -- not starting");
+            return false;
+        }
     }
     if (gNDpy <= 0 || fIndex >= (unsigned)gNDpy) {
         FBLOG("index %u: only %d display(s) connected -- nothing to drive, not starting", fIndex, gNDpy);
@@ -2119,6 +2150,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
     }
     for (int k = 0; k < gNDpy; k++) {
         bool listed = false;
+        if (!gDpy[k].handle) continue;   // the proxy's slot (gProxySlot): not a display, nothing to ask NVKMS
         for (NvU32 i = 0; i < n; i++) if (gDpy[k].handle == handles[i]) { listed = true; break; }
         if (listed) continue;
         nvu_zero(dd, sizeof *dd); dd->handle = gDpy[k].handle;
@@ -2139,6 +2171,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
         if (gFBs[i] && !gFBs[i]->fDpyLost) gFBs[i]->publishDisplayAudioProperties();
     if (sl) IORecursiveLockUnlock(sl);
     IOFree(dd, sizeof *dd);
+    const bool lost = nnotify > 0;
     for (unsigned f = 0; f < nnotify; f++) {
         notify[f]->notifyConnectionChanged(500);
         notify[f]->release();
@@ -2162,9 +2195,11 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
         }
         fb->release();
     }
+    if (nrelight) proxyEvent(NVRM_PXE_RTX_LIT);   // a display this GPU already drove is lit again: WindowServer knows it
+    if (lost) proxyEvent(NVRM_PXE_RTX_GONE);
     surroundCheck();
     if (!added) {   // still nothing: a boot that found no display keeps looking, 3 s apart, a few times
-        if (gNDpy == 0 && gBootRetry < kNvrmBootRetries) {
+        if (nvrmDisplaysFound() == 0 && gBootRetry < kNvrmBootRetries) {
             const unsigned ms = nvrmBootRetryDelayMs(gBootRetry++);
             if (ms && gHotplug) { uint64_t d; clock_interval_to_deadline(ms, kMillisecondScale, &d); thread_call_enter_delayed(gHotplug, d); }
         }
@@ -3337,6 +3372,24 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
         fHwVblWanted = false;
         registerPowerDriver(this, kFBPowerStates, 2);
         FBLOG("proxy: started on %s (vbl timer %s)", provider->getName(), fVblTimer ? "armed" : "ALLOCATE FAILED");
+        {
+            IORecursiveLock *pl = startLock();
+            if (pl) IORecursiveLockLock(pl);
+            if (gProxyFB != this) { retain(); if (gProxyFB) gProxyFB->release(); gProxyFB = this; }
+            gProxyState = NVRM_PXS_SHOWN;
+            if (gProxyMode == NVRM_PROXY_MODE_AUTO && !gProxyCall) gProxyCall = nvrmfbCall(proxyFire, nullptr);
+            if (pl) IORecursiveLockUnlock(pl);
+        }
+        // auto: an Intel framebuffer driver that starts later (its kext is in the system collection, which loads after
+        // this one) takes the integrated GPU's display engine and memory; the proxy retires the moment it publishes.
+        // A first-publish notification also reports one that is already there.
+        if (gProxyMode == NVRM_PROXY_MODE_AUTO && gProxyCall && !gProxyNotifier) {
+            if (OSDictionary *m = IOService::serviceMatching("IOFramebuffer")) {
+                gProxyNotifier = IOService::addMatchingNotification(gIOFirstPublishNotification, m, proxyIntelFbSeen, nullptr, nullptr, 0);
+                m->release();
+            }
+            FBLOG("proxy: watching for an Intel framebuffer driver (%s)", gProxyNotifier ? "armed" : "NOTIFIER FAILED");
+        }
         fbGuardCleared("the integrated-GPU panel proxy started");
         return true;
     }
@@ -3411,6 +3464,21 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
     }
     if (fHwVblCb && fKms && fDev) {
         fKms->unregisterVblankIntrCallback(fDev, fHead, fHwVblCb); fHwVblCb = nullptr;
+    }
+    if (fProxy && gProxyFB == this) {
+        // proxyEvent arms the call only under the lock and only while gProxyFB is set, so after this block nothing can
+        // enter it again; then the notifier goes (remove() waits out a running handler) and the call is drained
+        IORecursiveLock *pl = startLock();
+        if (pl) IORecursiveLockLock(pl);
+        gProxyState = NVRM_PXS_NONE; gProxyFB = nullptr;
+        thread_call_t c = gProxyCall; gProxyCall = nullptr;
+        if (pl) IORecursiveLockUnlock(pl);
+        if (gProxyNotifier) { gProxyNotifier->remove(); gProxyNotifier = nullptr; }
+        if (c) {
+            thread_call_cancel(c);
+            while (!thread_call_free(c)) { thread_call_cancel(c); IOSleep(1); }
+        }
+        release();
     }
     if (fIndex < sizeof gFBs / sizeof gFBs[0]) {
         IORecursiveLock *sl = startLock();
@@ -3520,15 +3588,16 @@ void NVRMNVDAFramebuffer::free()
 // console that is not inside this GPU's own BARs (nvrm_proxy_decide).
 bool NVRMNVDAFramebuffer::proxyFind()
 {
-    int on = 0;
-    PE_parse_boot_argn("nvfbigpu", &on, sizeof on);
+    uint32_t arg = 0;
+    const enum nvrm_proxy_mode mode = nvrm_proxy_mode_of(PE_parse_boot_argn("nvfbigpu", &arg, sizeof arg), arg);
+    const int on = mode != NVRM_PROXY_MODE_OFF;
     PE_Video v; nvu_zero(&v, sizeof v);
     struct nvrm_proxy_console c = {};
     if (on && getPlatform() && getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess) {
         c.base = (uint64_t)v.v_baseAddr & ~3ull; c.width = (uint32_t)v.v_width; c.height = (uint32_t)v.v_height;
         c.pitch = (uint32_t)v.v_rowBytes; c.depth = (uint32_t)v.v_depth;
     }
-    int intel = 0;
+    int intel = 0, driven = 0;
     if (on) {
         if (OSDictionary *m = IOService::serviceMatching("IOPCIDevice")) {
             if (OSIterator *it = IOService::getMatchingServices(m)) {
@@ -3538,7 +3607,20 @@ bool NVRMNVDAFramebuffer::proxyFind()
                     OSData *cls = d ? OSDynamicCast(OSData, d->getProperty("class-code")) : nullptr;
                     if (!ven || !cls || ven->getLength() < 2 || cls->getLength() < 3) continue;
                     const uint8_t *vb = (const uint8_t *)ven->getBytesNoCopy(), *cb = (const uint8_t *)cls->getBytesNoCopy();
-                    if ((vb[0] | (vb[1] << 8)) == 0x8086 && cb[2] == 0x03) { intel = 1; break; }
+                    if ((vb[0] | (vb[1] << 8)) != 0x8086 || cb[2] != 0x03) continue;
+                    intel = 1;
+                    // auto: an Intel framebuffer driver (Apple's AppleIntel*Framebuffer, or any IOFramebuffer) on this
+                    // device owns its display engine and the console's memory; the console is not ours to copy into
+                    if (OSIterator *ci = d->getChildIterator(gIOServicePlane)) {
+                        while (OSObject *co = ci->getNextObject()) {
+                            const char *cn = co->getMetaClass()->getClassName();
+                            if (OSDynamicCast(IOFramebuffer, co) || (cn && !strncmp(cn, "AppleIntel", 10))) {
+                                driven = 1; FBLOG("proxy: the integrated GPU is driven by %s", cn ? cn : "?");
+                            }
+                        }
+                        ci->release();
+                    }
+                    break;
                 }
                 it->release();
             }
@@ -3554,10 +3636,18 @@ bool NVRMNVDAFramebuffer::proxyFind()
             if (m) { bars[nb].base = (uint64_t)m->getPhysicalAddress(); bars[nb].size = (uint64_t)m->getLength(); nb++; }
         }
     }
-    const enum nvrm_proxy_verdict why = nvrm_proxy_decide(on, &c, intel, bars, nb);
+    const enum nvrm_proxy_verdict why = nvrm_proxy_decide_mode(mode, &c, intel, driven, bars, nb);
     if (why != NVRM_PROXY_OK) {
-        if (on) FBLOG("nvfbigpu=1 but no proxy (reason %d: 1 off, 2 no console, 3 bad format, 4 too large, 5 no Intel GPU, 6 own console)", (int)why);
+        if (on) FBLOG("nvfbigpu=%u but no proxy (reason %d: 1 off, 2 no console, 3 bad format, 4 too large, 5 no Intel GPU, "
+                      "6 own console, 7 an Intel framebuffer driver owns the integrated GPU)", (unsigned)arg, (int)why);
         return false;
+    }
+    gProxyMode = mode;
+    if (mode == NVRM_PROXY_MODE_AUTO) {
+        uint32_t sec = 0; const bool has = PE_parse_boot_argn("nvfbigpuback", &sec, sizeof sec);
+        gProxySettleMs = nvrm_proxy_settle_ms(has, sec);
+        FBLOG("proxy: auto (nvfbigpu=2): hands over to a display on this GPU, back to the panel %u s after the last one goes",
+              gProxySettleMs / 1000);
     }
     fPxBase = c.base; fPxW = c.width; fPxH = c.height; fPxPitch = c.pitch;
     fPxBytes = ((uint64_t)fPxPitch * fPxH + 0xfffull) & ~0xfffull;
@@ -3570,6 +3660,72 @@ bool NVRMNVDAFramebuffer::proxyMap()
     if (dm) { fPxMap = dm->map(c == 2 ? kIOMapInhibitCache : kIOMapWriteCombineCache); dm->release(); }
     FBLOG("proxy: panel framebuffer mapped %s -> %s", c == 2 ? "uncached" : "write-combined", fPxMap ? "ok" : "FAILED");
     return fPxMap != nullptr;
+}
+// Displays on this GPU that are connected and have a mode now. Called with startLock held.
+unsigned NVRMNVDAFramebuffer::rtxLitCount()
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; i++) {
+        NVRMNVDAFramebuffer *fb = gFBs[i];
+        if (fb && !fb->fProxy && !fb->fDpyLost && fb->fModeSet && !OSAddAtomic(0, &fb->fStopping)) n++;
+    }
+    return n;
+}
+// One step of nvrm_proxy_next, then its action on the proxy framebuffer. Only the connection state changes: the proxy's
+// mapping stays (the accelerator may be inside a copy it got before the hide), it just is not handed out while hidden.
+void NVRMNVDAFramebuffer::proxyEvent(enum nvrm_proxy_event e)
+{
+    if (gProxyMode != NVRM_PROXY_MODE_AUTO) return;
+    IORecursiveLock *pl = startLock();
+    if (pl) IORecursiveLockLock(pl);
+    NVRMNVDAFramebuffer *px = gProxyFB;
+    if (!px || OSAddAtomic(0, &px->fStopping)) { if (pl) IORecursiveLockUnlock(pl); return; }
+    const enum nvrm_proxy_state was = gProxyState;
+    const unsigned lit = rtxLitCount();
+    const enum nvrm_proxy_action a = nvrm_proxy_next(gProxyMode, &gProxyState, e, lit);
+    if (a == NVRM_PXA_HIDE || a == NVRM_PXA_RETIRE) px->fDpyLost = true;
+    else if (a == NVRM_PXA_SHOW) px->fDpyLost = false;
+    if (a == NVRM_PXA_ARM && gProxyCall) {   // under the lock: stop() takes the call away under it
+        uint64_t d; clock_interval_to_deadline(gProxySettleMs, kMillisecondScale, &d);
+        thread_call_enter_delayed(gProxyCall, d);
+    }
+    const enum nvrm_proxy_state now = gProxyState;
+    px->retain();
+    if (pl) IORecursiveLockUnlock(pl);
+    static const char *const kEv[] = { "display lit", "display gone", "settled", "Intel framebuffer" };
+    static const char *const kSt[] = { "none", "shown", "standby", "retired" };
+    if (a != NVRM_PXA_NONE)
+        FBLOG("proxy: %s with %u display(s) lit on this GPU: %s -> %s%s", kEv[e], lit, kSt[was], kSt[now],
+              a == NVRM_PXA_HIDE ? " (the desktop moves to this GPU's display; nothing is copied to the panel)" :
+              a == NVRM_PXA_SHOW ? " (the desktop comes back to the motherboard output)" :
+              a == NVRM_PXA_RETIRE ? " (the integrated GPU has a driver now; the panel is its own for the rest of the boot)" :
+              " (waiting before the desktop goes back to the motherboard output)");
+    if (a == NVRM_PXA_HIDE || a == NVRM_PXA_SHOW || a == NVRM_PXA_RETIRE) px->notifyConnectionChanged(500);
+    px->release();
+}
+void NVRMNVDAFramebuffer::proxyFire(thread_call_param_t, thread_call_param_t)
+{
+    if (OSCompareAndSwap(1, 0, &gProxyIntelFb)) proxyEvent(NVRM_PXE_IGPU_DRIVER);
+    else proxyEvent(NVRM_PXE_SETTLED);
+}
+// IOFramebuffer first-publish: is it on an Intel PCI device (Apple's AppleIntelFramebuffer, or any other driver)? Runs on
+// the publisher's thread, so it only flags it; proxyFire does the rest.
+bool NVRMNVDAFramebuffer::proxyIntelFbSeen(void *, void *, IOService *service, IONotifier *)
+{
+    if (!service || OSDynamicCast(NVRMNVDAFramebuffer, service)) return true;
+    for (IOService *p = service->getProvider(); p; p = p->getProvider()) {
+        OSData *ven = OSDynamicCast(OSData, p->getProperty("vendor-id"));
+        OSData *cls = OSDynamicCast(OSData, p->getProperty("class-code"));
+        if (!ven || !cls || ven->getLength() < 2 || cls->getLength() < 3) continue;
+        const uint8_t *vb = (const uint8_t *)ven->getBytesNoCopy(), *cb = (const uint8_t *)cls->getBytesNoCopy();
+        if ((vb[0] | (vb[1] << 8)) == 0x8086 && cb[2] == 0x03) {
+            IOLog("NVRMFB: proxy: Intel framebuffer %s published on the integrated GPU\n", service->getMetaClass()->getClassName());
+            OSCompareAndSwap(0, 1, &gProxyIntelFb);
+            if (thread_call_t c = gProxyCall) thread_call_enter(c);
+        }
+        break;   // the first PCI device up the chain is the one it drives
+    }
+    return true;
 }
 
 IOReturn NVRMNVDAFramebuffer::enableController()
@@ -3594,6 +3750,11 @@ IOReturn NVRMNVDAFramebuffer::enableController()
         notifyConnectionChanged(1500);
         FBLOG("fb%u: connect interrupt scheduled (1.5 s after the mode set)", fIndex);
     }
+    // A display plugged into this GPU after a proxy start has a mode now and the framework is about to hear of it: the
+    // proxy steps aside (nvfbigpu=2). Not waiting for WindowServer's own mode set: if it never adopts the display, the
+    // proxy would keep a desktop nobody sees (in auto the monitor was moved from the motherboard output to this GPU),
+    // and with the proxy gone it has to.
+    if (ok && fHotplugBorn && !fDpyLost) proxyEvent(NVRM_PXE_RTX_LIT);
     return kIOReturnSuccess;
 }
 IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
@@ -3639,6 +3800,7 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
         }
     }
     if (result == kIOReturnSuccess) refreshDisplayAudioProperties();
+    if (result == kIOReturnSuccess && !fProxy && !fDpyLost) proxyEvent(NVRM_PXE_RTX_LIT);   // WindowServer has this display
     return result;
 }
 void NVRMNVDAFramebuffer::publishStartupTiming()
@@ -5066,6 +5228,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         struct NVRMVramRequest *r = (struct NVRMVramRequest *)param1;
         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
         if (fProxy) {   // CPU-only scanout (phys 0): the accelerator copies each frame into kva
+            if (fDpyLost) return kIOReturnNotReady;   // auto: another display has the desktop, or the proxy retired
             if (!fPxMap && !proxyMap()) return kIOReturnNotReady;
             r->phys = 0; r->kva = (void *)fPxMap->getVirtualAddress(); r->handle = nullptr;
             r->actualSize = fPxBytes; r->width = fPxW; r->height = fPxH; r->pitch = fPxPitch;

@@ -43,7 +43,7 @@ check('the notebook answer comes from ACPI when a platform-power boot-arg is set
 
 fb = read('kexts/NVRMFB/fb/nvrm-fb.cpp')
 check('the proxy head exists behind nvfbigpu', 'PE_parse_boot_argn("nvfbigpu"' in fb and 'bool NVRMNVDAFramebuffer::proxyFind()' in fb)
-check('the proxy decision is the tested one', 'nvrm_proxy_decide(' in fb)
+check('the proxy decision is the tested one', 'nvrm_proxy_decide_mode(' in fb)
 for fn in ['enableController()', 'setDisplayMode(', 'validateDetailedTiming(', 'setDetailedTimings(', 'getInformationForDisplayMode(',
            'getPixelInformation(', 'getVRAMRange()', 'getApertureRange(', 'nvrmSetGamma(']:
     i = fb.find('NVRMNVDAFramebuffer::' + fn)
