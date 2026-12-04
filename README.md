@@ -107,6 +107,8 @@ Optional boot arguments, for troubleshooting:
 | `-nvrmnogo` | the driver idles until `nvrmctl go <pass>` instead of starting the GPU itself. |
 | `-nvrmnobootscreen` | do not snapshot the boot screen. |
 | `-nvrmnopm` | turns off system sleep support: NVRM stays out of the power tree, as before it had one. A Mac that sleeps then comes back without the GPU. See [docs/SLEEP-WAKE.md](docs/SLEEP-WAKE.md). |
+| `-nvrmaspmoff` | switches the card's PCIe link power states off at both ends (L0s, L1 and the L1 substates), like the firmware's "PEG ASPM: Disabled". For freezes or a lost display at light load with the slot at PCIe Gen 3, seen with RTX 5060-class cards on Intel 300/400-series boards. |
+| `nvrmlinkwatch=<seconds>` | checks the port above the card every `<seconds>` (5 is a good value) and logs any link retrain, speed or width change and PCIe error; the last state is kept in NVRAM (`nvram nullmoth-link`) so a freeze still leaves a record. NVRAM is written only when something changed, at most 24 times per boot. |
 
 Add every key you set to `NVRAM → Delete` as well, so the values are rewritten each boot.
 

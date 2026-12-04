@@ -15,6 +15,7 @@
 #include "nvrm_bar_recover.h"
 #include "nvrm_shutdown_plan.h"
 #include "nvrm_aspm.h"
+#include "nvrm_linkwatch.h"
 #include "nvrm_work_mark.h"
 
 extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
@@ -31,6 +32,7 @@ extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
 #include <mach/mach_time.h>
 #include <kern/sched_prim.h>
 #include <libkern/OSDebug.h>
+#include <sys/random.h>
 
 extern "C" {
 #include <mach/mach_types.h>
@@ -186,6 +188,24 @@ private:
     UInt16 fOrigEpLnkCtl = 0xffff, fOrigUpLnkCtl = 0xffff;   // what the firmware left; 0xffff = not changed by us
     void enableAspmL1();
     void restoreAspm();
+    // -nvrmaspmoff and the link watch (nvrmlinkwatch=<seconds>): kexts/NVRM/nvrm_linkwatch.h
+    bool            fAspmForcedOff = false;
+    uint32_t        fLinkWatchMs = 0;
+    thread_call_t   fLinkCall = nullptr;
+    volatile UInt32 fLinkStop = 0;
+    uint32_t        fLinkBootId = 0;
+    unsigned        fLinkLogs = 0;
+    bool            fLinkCrumbFailed = false;
+    NvrmLinkRegs    fLinkPort = {}, fLinkCard = {};
+    NvrmLinkTotals  fLinkTotals = {};
+    NvrmCrumbBudget fLinkBudget = {};
+    IOPCIDevice *linkPort();
+    void forceAspmOff(bool again);
+    void linkStart();
+    void linkCheck();
+    void linkStop();
+    void linkCrumbWrite(uint32_t upSec);
+    static void linkTick(thread_call_param_t p0, thread_call_param_t p1);
     void publishBarFacts();
     struct RebarFacts { bool cap; UInt32 supported; UInt64 firmwareSize; } fRebar = {};
     NvrmBarUndo fBarUndo = {};          // what placeLargeBar1 changed, for systemWillShutdown
@@ -2069,6 +2089,7 @@ IOReturn NVRM::go(uint32_t pass)
         fPassDone = 2;
         enableAspmL1();
         rtd3Arm();
+        linkStart();
         {
             NvU32 ramKb = 0, totalKb = 0, qst = 0;
             if (nvrm_query_vram_kb(nv->gpu_id, &ramKb, &totalKb, &qst) && ramKb) {
@@ -2108,6 +2129,7 @@ void NVRM::interruptOccurred(IOInterruptEventSource *src, int count)
 void NVRM::stop(IOService *provider)
 {
     nvrm_power_stop();
+    linkStop();
     // End the late-arm watcher before the adapter goes: it polls every 100 ms for the flag, but may be inside an arming
     // (about 15 s at most), so the wait is bounded at 20 s and says so if the thread is still there.
     OSCompareAndSwap(0, 1, &fStopWatch);
@@ -2174,6 +2196,7 @@ void NVRM::shutdownFull(void *p0, wait_result_t)
 void NVRM::systemWillShutdown(IOOptionBits specifier)
 {
     char off[8] = { 0 };
+    linkStop();   // no link record is written once the system is going down
     if (!fShutdownHandled && !PE_parse_boot_argn("-nvrmnoshutdown", off, sizeof off) && fPCI) {
         fShutdownHandled = true;
         LOG("shutdown: %s - quiescing the GPU", specifier == kIOMessageSystemWillRestart ? "restart" : "power off");
@@ -2233,6 +2256,8 @@ void NVRM::enableAspmL1()
 {
     char off[8] = { 0 };
     if (PE_parse_boot_argn("-nvrmnoaspm", off, sizeof off)) { fPCI->setProperty("nvrm-aspm", "off (-nvrmnoaspm)"); return; }
+    // -nvrmaspmoff: the opposite of the opt-in below, the firmware's "PEG ASPM: Disabled" from the driver (forceAspmOff).
+    if (PE_parse_boot_argn("-nvrmaspmoff", off, sizeof off)) { forceAspmOff(false); return; }
     // Opt-in (nvrmaspm=1). Linux's default policy keeps the link as the firmware set it, and NVIDIA's own driver turns
     // L1 on only for chipsets it lists; a desktop link pushed into L1 without the common-clock, L1 substate and LTR set-up
     // the PCI core does can drop the card off the bus when it idles. Laptop firmware that wants L1 has already set it.
@@ -2271,6 +2296,173 @@ void NVRM::restoreAspm()
     if (ec) fPCI->configWrite16(ec + 0x10, fOrigEpLnkCtl);
     if (uc) up->configWrite16(uc + 0x10, fOrigUpLnkCtl);
     fOrigEpLnkCtl = 0xffff;
+}
+
+// ---- The link watch and -nvrmaspmoff (nvrm_linkwatch.h) --------------------------------------------------------------
+IOPCIDevice *NVRM::linkPort()
+{
+    if (IOService *pp = fPCI->getProvider())
+        if (IOService *u = pp->getProvider()) if (u->metaCast("IOPCIDevice")) return static_cast<IOPCIDevice *>(u);
+    return NULL;
+}
+
+static uint32_t nvrmUpSeconds()
+{
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return (uint32_t)(ns / 1000000000ull);
+}
+
+// -nvrmaspmoff: L0s, L1 and the L1 substates off at both ends of the card's link. RTX 5060-class cards on PCIe Gen 3
+// boards froze at light load with the firmware's PEG ASPM on and ran with it off; this is that switch for boards whose
+// firmware does not offer it, and a way to test it without a firmware change. It runs again after every wake (IOPCIFamily
+// restores what it saved) and from the link watch if the bits come back. Not put back at shutdown: the firmware sets the
+// link up again at power-on, and handing L1 back for the last seconds of a restart is the window this exists to close.
+void NVRM::forceAspmOff(bool again)
+{
+    IOPCIDevice *up = linkPort();
+    const NvrmLinkRegs e = nvrmLinkRead(fPCI, &fLinkCard), u = nvrmLinkRead(up, &fLinkPort);
+    if (!e.present || !u.present) {
+        fPCI->setProperty("nvrm-aspm", "off asked (-nvrmaspmoff), no PCIe capability at one end");
+        LOG("aspm: -nvrmaspmoff - no PCIe capability on the card or the port above it, nothing changed");
+        return;
+    }
+    const NvrmAspmOff p = nvrmAspmOffPlan(&e, &u);
+    nvrmAspmOffApply(fPCI, up, &e, &u, &p);
+    fAspmForcedOff = true;
+    const NvrmLinkRegs e2 = nvrmLinkRead(fPCI, &e), u2 = nvrmLinkRead(up, &u);
+    const bool ok = !(e2.lnkCtl & 3) && !(u2.lnkCtl & 3) && !(e2.l1ss && (e2.l1ssCtl1 & 0xf)) && !(u2.l1ss && (u2.l1ssCtl1 & 0xf));
+    fPCI->setProperty("nvrm-aspm", ok ? "off (-nvrmaspmoff)" : "off asked (-nvrmaspmoff), not accepted");
+    if (!again || fLinkTotals.aspmBack <= 8)
+        LOG("aspm: -nvrmaspmoff%s - %s (card Link Control 0x%04x -> 0x%04x, port 0x%04x -> 0x%04x, L1 substates card 0x%x -> 0x%x, port 0x%x -> 0x%x)",
+            again ? " (it had come back on)" : "", !p.change ? "already off as the firmware left it" : ok ? "switched off" : "written but not accepted",
+            e.lnkCtl, e2.lnkCtl, u.lnkCtl, u2.lnkCtl, e.l1ss ? e.l1ssCtl1 & 0xf : 0, e2.l1ss ? e2.l1ssCtl1 & 0xf : 0,
+            u.l1ss ? u.l1ssCtl1 & 0xf : 0, u2.l1ss ? u2.l1ssCtl1 & 0xf : 0);
+    fLinkCard = e2; fLinkPort = u2;
+}
+
+// Once per start, after the adapter is up. Always: the link as both ends see it goes to the log and to nvrm-link, and the
+// record a previous boot left in NVRAM to nvrm-link-previous (a boot that froze cannot report itself). Only with
+// nvrmlinkwatch=<seconds>: the port above the card is read every <seconds> and what changes is logged and kept in NVRAM.
+void NVRM::linkStart()
+{
+    if (fLinkCall) return;   // a second pass 2 (a hand-run go) keeps the watch it has
+    if (IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+        OSObject *o = options->copyProperty(NVRM_LINK_CRUMB_VAR);
+        if (OSData *d = OSDynamicCast(OSData, o)) {
+            char prev[kNvrmCrumbLen + 1] = { 0 };
+            const unsigned n = d->getLength() < kNvrmCrumbLen ? d->getLength() : kNvrmCrumbLen;
+            memcpy(prev, d->getBytesNoCopy(), n);
+            fPCI->setProperty("nvrm-link-previous", prev);
+            LOG("link: the record the previous watched boot left: %s", prev);
+        }
+        if (o) o->release();
+        options->release();
+    }
+    IOPCIDevice *up = linkPort();
+    fLinkPort = nvrmLinkRead(up, &fLinkPort);
+    fLinkCard = nvrmLinkRead(fPCI, &fLinkCard);
+    {
+        char b[kNvrmCrumbLen];
+        nvrmLinkCrumb(b, sizeof b, 0, nvrmUpSeconds(), &fLinkPort, &fLinkCard, NULL);
+        fPCI->setProperty("nvrm-link", b);
+    }
+    const NvrmLinkRegs &P = fLinkPort, &C = fLinkCard;
+    LOG("link: port%s Gen %u x%u (target Gen %u, max Gen %u x%u) Link Control 0x%04x Link Status 0x%04x Device Status 0x%04x "
+        "Device Control 2 0x%04x AER %s cor 0x%08x unc 0x%08x L1 substates %s 0x%x",
+        P.present ? "" : " (not read)", nvrmLinkGen(P.lnkSta), nvrmLinkWidth(P.lnkSta), P.lnkCtl2 & 0xf, P.lnkCap & 0xf,
+        (P.lnkCap >> 4) & 0x3f, P.lnkCtl, P.lnkSta, P.devSta, P.devCtl2, P.aer ? "at start" : "none", P.aerCor, P.aerUnc,
+        P.l1ss ? "control" : "none", P.l1ssCtl1 & 0xf);
+    LOG("link: card%s Gen %u x%u (target Gen %u, max Gen %u x%u) Link Control 0x%04x Link Status 0x%04x Device Status 0x%04x "
+        "Device Control 2 0x%04x AER %s cor 0x%08x unc 0x%08x L1 substates %s 0x%x",
+        C.gone ? " (does not answer)" : C.present ? "" : " (not read)", nvrmLinkGen(C.lnkSta), nvrmLinkWidth(C.lnkSta), C.lnkCtl2 & 0xf,
+        C.lnkCap & 0xf, (C.lnkCap >> 4) & 0x3f, C.lnkCtl, C.lnkSta, C.devSta, C.devCtl2, C.aer ? "at start" : "none", C.aerCor,
+        C.aerUnc, C.l1ss ? "control" : "none", C.l1ssCtl1 & 0xf);
+    uint32_t sec = 0;
+    const bool given = PE_parse_boot_argn("nvrmlinkwatch", &sec, sizeof sec);
+    fLinkWatchMs = nvrmLinkWatchMs(given, sec);
+    if (!fLinkWatchMs || !up || !P.present) {
+        fPCI->setProperty("nvrm-link-watch", fLinkWatchMs ? "off (no port above the card to read)" : "off (nvrmlinkwatch=<seconds> turns it on)");
+        return;
+    }
+    nvrmLinkAck(up, &fLinkPort);   // start clean: the status bits from before this point are in the log line above
+    read_random(&fLinkBootId, sizeof fLinkBootId);
+    fLinkBudget.pending = true;    // the first record: the link as this boot started, so a freeze with no event still says so
+    if (nvrmCrumbAllow(&fLinkBudget, (uint64_t)nvrmUpSeconds() * 1000ull)) linkCrumbWrite(nvrmUpSeconds());
+    fLinkCall = thread_call_allocate(&NVRM::linkTick, this);
+    if (!fLinkCall) { fPCI->setProperty("nvrm-link-watch", "off (no thread call)"); return; }
+    fPCI->setProperty("nvrm-link-watch", (unsigned long long)(fLinkWatchMs / 1000), 32);
+    LOG("link: watching the port above the card every %u s (boot record 0x%08x in NVRAM %s)", fLinkWatchMs / 1000, fLinkBootId, NVRM_LINK_CRUMB_VAR);
+    uint64_t dl; clock_interval_to_deadline(fLinkWatchMs, kMillisecondScale, &dl);
+    thread_call_enter_delayed(fLinkCall, dl);
+}
+
+void NVRM::linkTick(thread_call_param_t p0, thread_call_param_t)
+{
+    NVRM *s = (NVRM *)p0;
+    if (s->fLinkStop) return;
+    if (OSAddAtomic(0, &s->fGpuPm) == kGpuPmRunning) s->linkCheck();   // asleep or lost: the port may be powered down
+    if (s->fLinkStop) return;
+    uint64_t dl; clock_interval_to_deadline(s->fLinkWatchMs, kMillisecondScale, &dl);
+    thread_call_enter_delayed(s->fLinkCall, dl);
+}
+
+// One look at the link. Only the port above the card is read every time: it is part of the CPU or the chipset, so the
+// read never crosses the link. The card is read only when the port saw something (or with -nvrmaspmoff, where the link
+// never sleeps anyway): every read of the card goes over the link and wakes it from L1, which would hide what is watched.
+void NVRM::linkCheck()
+{
+    IOPCIDevice *up = linkPort();
+    const uint32_t now = nvrmUpSeconds();
+    const NvrmLinkRegs port = nvrmLinkRead(up, &fLinkPort);
+    unsigned ev = nvrmLinkEvents(&fLinkPort, &port, fAspmForcedOff);
+    NvrmLinkRegs card = fLinkCard;
+    if ((ev || fAspmForcedOff) && !fLinkCard.gone) {   // a card that is gone is said once, not read again
+        card = nvrmLinkRead(fPCI, &fLinkCard);
+        if (card.gone) ev |= kLinkEvGone;
+        else if (fAspmForcedOff && card.present && (card.lnkCtl & 3)) ev |= kLinkEvAspmBack;
+    }
+    if (ev & ~kLinkEvAspmBack) nvrmLinkAck(up, &port);
+    fLinkPort = port; fLinkCard = card;
+    if (ev) {
+        nvrmLinkTally(&fLinkTotals, ev, &port, now);
+        fLinkBudget.pending = true;
+        if (++fLinkLogs <= 64 || (fLinkLogs % 64) == 0)
+            LOG("link: event 0x%x at %u s (#%u): port Gen %u x%u Link Status 0x%04x Link Control 0x%04x AER cor 0x%08x unc 0x%08x; "
+                "card%s Gen %u x%u Link Control 0x%04x Device Status 0x%04x AER cor 0x%08x unc 0x%08x",
+                ev, now, fLinkTotals.events, nvrmLinkGen(port.lnkSta), nvrmLinkWidth(port.lnkSta), port.lnkSta, port.lnkCtl,
+                port.aerCor, port.aerUnc, card.gone ? " GONE" : card.present ? "" : " (not read)", nvrmLinkGen(card.lnkSta),
+                nvrmLinkWidth(card.lnkSta), card.lnkCtl, card.devSta, card.aerCor, card.aerUnc);
+        if (ev & kLinkEvAspmBack) forceAspmOff(true);
+    }
+    if (nvrmCrumbAllow(&fLinkBudget, (uint64_t)now * 1000ull)) linkCrumbWrite(now);
+}
+
+// The record goes to NVRAM with an immediate sync (the boot guard's way): a freeze never reaches the sync at shutdown.
+void NVRM::linkCrumbWrite(uint32_t upSec)
+{
+    char b[kNvrmCrumbLen];
+    const size_t n = nvrmLinkCrumb(b, sizeof b, fLinkBootId, upSec, &fLinkPort, &fLinkCard, &fLinkTotals);
+    fPCI->setProperty("nvrm-link-last", b);
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return;
+    bool ok = false;
+    if (OSData *d = OSData::withBytes(b, (unsigned)n)) { ok = options->setProperty(NVRM_LINK_CRUMB_VAR, d); d->release(); }
+    nvrm_guard_sync(options);
+    options->release();
+    if (!ok && !fLinkCrumbFailed) { fLinkCrumbFailed = true; LOG("link: NVRAM did not take the record (not native or not writable); the log still has it"); }
+}
+
+// Before stop and at shutdown. The tick re-arms itself unless fLinkStop is set, so it is cancelled until it is no longer
+// pending (a tick that was running when the flag went up may have armed one more, which then sees the flag and stops).
+void NVRM::linkStop()
+{
+    if (!fLinkCall) return;
+    OSCompareAndSwap(0, 1, &fLinkStop);
+    for (int i = 0; i < 4; i++) {
+        thread_call_cancel_wait(fLinkCall);
+        if (thread_call_free(fLinkCall)) { fLinkCall = nullptr; return; }
+    }
+    LOG("link: the watch's thread call is still pending after 4 cancels; leaving it (it checks the stop flag)");
 }
 
 // What the app shows about the BAR: sizes in MB and whether the platform decodes above 4 GB. Keys on the PCI device:

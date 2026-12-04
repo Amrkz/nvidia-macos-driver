@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Diagnostics
+- The GPU's PCIe link (speed, width, ASPM, L1 substates, PCIe error status at both ends) is logged at every start and published as `nvrm-link`; the record a frozen boot left in NVRAM is published as `nvrm-link-previous`.
+- `nvrmlinkwatch=<seconds>` watches the port above the card for retrains, speed or width changes and PCIe errors, and keeps the last state in NVRAM (`nullmoth-link`) so a hard freeze leaves evidence.
+- `-nvrmaspmoff` switches the link's power states off at both ends, the firmware's "PEG ASPM: Disabled" from the driver.
+
 ## 3.2
 
 ### Fixes
