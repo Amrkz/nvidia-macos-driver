@@ -1788,10 +1788,27 @@ static void nvSurfMark(unsigned int id, bool pending)
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
 }
+// Boot-arg nvrmhang (NVRM's hang watch, nvrm_hang_policy.h): a composite given up on, and the first one that finished in
+// time after that, are told to NVRM, which judges from them whether the GPU still makes progress. Nothing is sent while
+// composites finish in time. Once NVRM answers that the GPU is marked lost (its fail-safe, or a failed wake), swaps stop
+// waiting for composites that can no longer finish.
+static int gSurfHangOn = -1;
+static volatile SInt32 gSurfHangLost;
+static bool gSurfHangLate;
+static void nvSurfHangReport(bool ready)
+{
+    if (gSurfHangOn < 0) { uint32_t v = 0; gSurfHangOn = PE_parse_boot_argn("nvrmhang", &v, sizeof v) && v ? 1 : 0; }
+    if (!gSurfHangOn || (ready && !gSurfHangLate)) return;
+    gSurfHangLate = !ready;
+    NVAccel *a = NVAccel::forDisplay();
+    IOService *rm = a ? a->fNVRM : nullptr;   // never looked up here (that can wait): this is WindowServer's swap path
+    if (rm && rm->callPlatformFunction("NVRMHangSignal", false, (void *)(uintptr_t)(ready ? 2 : 1), nullptr, nullptr, nullptr) == kIOReturnNotReady)
+        OSCompareAndSwap(0, 1, &gSurfHangLost);
+}
 static bool nvSurfWaitReady(unsigned int id)
 {
     IOLock *l = gSurfPendLock;
-    if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
+    if (!l || !id || !gSurfGpuOn || gSurfHangLost) return true;   // switched off: marks left from before never hold a swap
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true;
@@ -1809,6 +1826,7 @@ static bool nvSurfWaitReady(unsigned int id)
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
+        nvSurfHangReport(ready);
     }
     return ready;
 }

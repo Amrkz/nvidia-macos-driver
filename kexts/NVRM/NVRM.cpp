@@ -16,6 +16,7 @@
 #include "nvrm_shutdown_plan.h"
 #include "nvrm_aspm.h"
 #include "nvrm_work_mark.h"
+#include "nvrm_hang_policy.h"
 
 extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
 #include <IOKit/IOService.h>
@@ -226,6 +227,30 @@ private:
     bool placeLargeBar1();
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interruptOccurred(IOInterruptEventSource *src, int count);
+public:
+    void hangNoteXid(unsigned xid);
+private:
+    // GPU hang detection and recovery, boot-arg nvrmhang (nvrm_hang_policy.h; the code sits before callPlatformFunction).
+    // Without the boot-arg only fPmSerial is used, and it is never contended.
+    IOLock       *fPmSerial = nullptr;     // one GPU suspend + resume at a time: system sleep, or a hang restart
+    thread_call_t fHangCall = nullptr;     // the once-a-second tick
+    IOLock       *fHangLock = nullptr;     // fHang and fHangLogged
+    NvrmHangState  fHang = {};
+    NvrmHangLimits fHangLim = {};
+    int          fHangLogged = -1;
+    // Filled without a lock: nv_log_error runs inside RM with its locks held, possibly on the interrupt work loop.
+    volatile SInt32 fHangXidCount[5] = {}, fHangXidLast[5] = {};
+    volatile SInt32 fHangSurfTimeouts = 0, fHangSurfDone = 0, fHangFwSlow = 0, fHangRcFail = 0;
+    volatile SInt32 fHangStopping = 0, fHangActing = 0;
+    bool         fHangRestart = false;     // the suspend + resume running now is a hang restart, not system sleep
+    void hangStart();
+    void hangStop();
+    void hangTick();
+    bool hangBusAlive();
+    bool hangPreflight(int verdict, const char **why);
+    void hangFailSafe(int verdict);
+    static void hangTickFire(thread_call_param_t p0, thread_call_param_t p1);
+    static void hangRecover(void *p0, wait_result_t w);
 };
 extern "C" { extern volatile int nv_xnu_in_isr; extern volatile thread_t nv_xnu_isr_thread; void nv_xnu_dump_live_allocs(void); }
 static volatile unsigned long gNvIsrCount = 0, gNvIsrHandled = 0;
@@ -235,6 +260,50 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrm_isr_handled, CTLFLAG_RD, (int64_t *)&gNvIsrHa
 static volatile SInt64 gNvEvtPosts = 0, gNvEvtMatched = 0, gNvEvtWaits = 0, gNvEvtSlept = 0;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_evt_posts, CTLFLAG_RD, (int64_t *)&gNvEvtPosts, "RM events posted to user clients");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_evt_waits, CTLFLAG_RD, (int64_t *)&gNvEvtWaits, "user event waits");
+
+// GPU hang watch (boot-arg nvrmhang): the switches and the counters read from a shell. The watch itself sits before
+// NVRM::callPlatformFunction; the rules are in nvrm_hang_policy.h.
+#include <sys/errno.h>
+static int nvrmHangMode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        uint32_t v = 0, rtd3 = 0;
+        mode = PE_parse_boot_argn("nvrmhang", &v, sizeof v) ? (int)(v > 3 ? 3 : v) : 0;
+        // D3cold (nvrtd3=1) suspends and resumes the GPU from its own thread, outside setPowerState: a restart could
+        // cross it, so with it the watch stops at failing safe.
+        if (mode == 3 && PE_parse_boot_argn("nvrtd3", &rtd3, sizeof rtd3) && rtd3) {
+            mode = 2;
+            kprintf("NVRM-xnu: hang watch: nvrmhang=3 with nvrtd3 - restarts off, level 2 (fail safe) instead\n");
+        }
+    }
+    return mode;
+}
+static bool nvrmHangRmCallbacks(void) { char nb[8] = { 0 }; return !PE_parse_boot_argn("-nvrmhangnorc", nb, sizeof nb); }
+static uint64_t nvrmHangNowMs(void) { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000ull; }
+// Takes what a counter holds and leaves it at zero; increments that land in between are kept for the next tick.
+static SInt32 nvrmHangDrain(volatile SInt32 *v) { const SInt32 n = OSAddAtomic(0, v); if (n) OSAddAtomic(-n, v); return n; }
+
+// Read from a shell, also over SSH while the screen is frozen. Registered only with nvrmhang.
+static volatile SInt32 gHangVerdict, gHangLastXid, gHangInject;
+SYSCTL_INT(_debug, OID_AUTO, nvrm_hang, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gHangVerdict, 0,
+           "nvrmhang verdict: 0 ok, 1 suspect, 2 stalled, 3 fatal, 4 lost, 5 given up (marked lost until restart)");
+SYSCTL_INT(_debug, OID_AUTO, nvrm_hang_xid, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gHangLastXid, 0, "nvrmhang: the last Xid the RM reported");
+static int nvrm_hang_inject_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, nvrm_hang_inject, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, nvrm_hang_inject_sysctl, "I",
+            "nvrmhang test (root): 1 a stall, 2 a fatal Xid 120, 3 two dead bus reads; fed to the policy, the GPU is not touched");
+// The injection feeds made-up events to the policy so its logging, fail-safe and restart can be tried on a healthy GPU.
+// It never touches the GPU itself; what the policy then does (at nvrmhang=2 mark the GPU lost, at 3 restart it) is real.
+static int nvrm_hang_inject_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = 0;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (nvrmHangMode() < 1) return EPERM;
+    if (v < 1 || v > 3) return EINVAL;
+    OSCompareAndSwap(0, v, &gHangInject);   // the next tick takes it
+    return 0;
+}
 
 // System sleep gate, the nv_system_pm_lock of kernel-open/nvidia/nv.c. Linux freezes user space before suspend and
 // still takes that lock in every ioctl; macOS freezes nothing, so on wake WindowServer and Metal apps called into RM
@@ -796,6 +865,10 @@ bool NVRM::startGPU(IOService *provider)
     if (!fPCI) return false;
     // An unavailable telemetry lock disables this optional interface, not the GPU.
     fUtilizationLock = IOLockAlloc();
+    fPmSerial = IOLockAlloc();   // without it a hang restart is refused (hangRecover) and system sleep runs as before
+    if (nvrmHangMode() >= 1) LOG("hang watch: nvrmhang=%d (%s)%s", nvrmHangMode(),
+        nvrmHangMode() == 1 ? "watch and log" : nvrmHangMode() == 2 ? "watch, fail safe" : "watch, one restart per boot, then fail safe",
+        nvrmHangRmCallbacks() ? "" : " - RM's once-a-second callbacks left off (-nvrmhangnorc)");
     gNVRMTab.add(this, nvrmMultiGpu(), provider->getProperty("nullmoth-auto-primary") == kOSBooleanTrue);
     nv_xnu_log_init();
     // The kernel mapping table is serialised, so its lock has to exist before RM maps anything.
@@ -814,6 +887,10 @@ bool NVRM::startGPU(IOService *provider)
             sysctl_register_oid(&sysctl__debug_nvrm_isr_count); sysctl_register_oid(&sysctl__debug_nvrm_isr_handled);
             sysctl_register_oid(&sysctl__debug_nvrm_evt_posts); sysctl_register_oid(&sysctl__debug_nvrm_evt_waits);
             sysctl_register_oid(&sysctl__debug_nvrm_pm_waited);
+            if (nvrmHangMode() >= 1) {
+                sysctl_register_oid(&sysctl__debug_nvrm_hang); sysctl_register_oid(&sysctl__debug_nvrm_hang_xid);
+                sysctl_register_oid(&sysctl__debug_nvrm_hang_inject);
+            }
         }
     }
     UInt8 bus = fPCI->getBusNumber(), dev = fPCI->getDeviceNumber(), fn = fPCI->getFunctionNumber();
@@ -2069,6 +2146,7 @@ IOReturn NVRM::go(uint32_t pass)
         fPassDone = 2;
         enableAspmL1();
         rtd3Arm();
+        hangStart();   // nvrmhang only; nothing without it
         {
             NvU32 ramKb = 0, totalKb = 0, qst = 0;
             if (nvrm_query_vram_kb(nv->gpu_id, &ramKb, &totalKb, &qst) && ramKb) {
@@ -2130,6 +2208,7 @@ void NVRM::stop(IOService *provider)
             IOLockUnlock(fUtilizationLock);
         }
     }
+    hangStop();   // before the adapter goes: the tick calls into RM
     if (fPmJoined) { PMstop(); fPmJoined = false; }
     if (fAdapter) { rm_shutdown_adapter(NULL, &fNv); fAdapter = false; }
     if (fIntSrc) { fIntSrc->disable(); if (fWorkLoop) fWorkLoop->removeEventSource(fIntSrc); fIntSrc->release(); fIntSrc = NULL; }
@@ -2298,6 +2377,8 @@ void NVRM::publishBarFacts()
 void NVRM::free()
 {
     if (fUtilizationLock) { IOLockFree(fUtilizationLock); fUtilizationLock = nullptr; }
+    if (fHangLock) { IOLockFree(fHangLock); fHangLock = nullptr; }
+    if (fPmSerial) { IOLockFree(fPmSerial); fPmSerial = nullptr; }
     super::free();
 }
 
@@ -2306,11 +2387,15 @@ extern "C" { void nvkms_xnu_suspend(NvU32 gpuId); void nvkms_xnu_resume(NvU32 gp
 IOReturn NVRM::setPowerState(unsigned long ordinal, IOService *device)
 {
     nv_xnu_power_refresh();        // a wake can be a change of power source; this runs before the firmware asks
+    // A hang restart (nvrmhang=3) runs gpuSuspend + gpuResume on its own thread; a sleep or wake arriving meanwhile waits
+    // for it here instead of suspending a GPU that is half way through a resume. Uncontended without nvrmhang=3.
+    if (fPmSerial) IOLockLock(fPmSerial);
     const SInt32 pm = OSAddAtomic(0, &fGpuPm);
     if (ordinal == 0 && pm == kGpuPmRunning && fAdapter) gpuSuspend();
     else if (ordinal != 0 && pm == kGpuPmSuspended) { nv_rtd3_before_system_resume(); gpuResume(); }
     else LOG("power: setPowerState %lu (gpu %s, adapter %s) - nothing to do", ordinal,
              pm == kGpuPmRunning ? "running" : pm == kGpuPmSuspended ? "suspended" : "lost", fAdapter ? "up" : "down");
+    if (fPmSerial) IOLockUnlock(fPmSerial);
     return kIOPMAckImplied;
 }
 
@@ -2567,7 +2652,8 @@ void NVRM::notifyFramebuffers(uintptr_t state)
         while (fbs) {
             IOService *fb = OSDynamicCast(IOService, fbs->getNextObject());
             if (!fb) break;
-            if (fb->callPlatformFunction(fn, false, (void *)state, NULL, NULL, NULL) == kIOReturnSuccess) told++;
+            // p2 non-NULL: a hang restart (nvrmhang=3), not a system sleep; an NVRMFB from before it ignores p2
+            if (fb->callPlatformFunction(fn, false, (void *)state, fHangRestart ? (void *)1 : NULL, NULL, NULL) == kIOReturnSuccess) told++;
         }
         OSSafeReleaseNULL(fbs);
     }
@@ -2590,6 +2676,269 @@ public:
 };
 OSDefineMetaClassAndStructors(IOAccelNVRMBridge, NVRMUserClient)
 
+
+// ---- GPU hang detection and recovery (boot-arg nvrmhang; nvrm_hang_policy.h holds the rules and the levels) ----
+// Linux runs the RM's once-a-second callbacks from its rc timer (nv_start_rc_timer, kernel-open/nvidia/nv.c): the GSP
+// heartbeat check (_kgspHealthPeriodicHealthCheck), "is the GPU still on the bus" (_kbifCheckIfGpuExists) and the
+// graphics watchdog channel. Here nv_start_rc_timer was the weak stub in nv_xnu_stubs.cpp, so none of them ever ran: a GSP
+// that stopped answering was noticed only by the next RPC, a GPU that left the bus not at all. With nvrmhang the timer is
+// real (-nvrmhangnorc keeps the RM's callbacks off and watches with the driver's own signals only), and the same tick feeds
+// the policy what the driver sees and carries out the action it returns. Without nvrmhang none of this runs.
+// From nv_log_error (os-xnu.cpp), inside RM: counters only, no lock, no log line (nv_log_error has printed the Xid).
+extern "C" void nvrm_hang_note_xid(nv_state_t *nv, unsigned xid)
+{
+    if (nvrmHangMode() < 1) return;
+    NVRM *s = nv && nv->os_state ? (NVRM *)nv->os_state : gNVRMTab.at(0);   // the control device has no NVRM: the primary
+    if (s) s->hangNoteXid(xid);
+}
+void NVRM::hangNoteXid(unsigned xid)
+{
+    const int c = nvrmXidClass(xid);
+    OSIncrementAtomic(&fHangXidCount[c]);
+    fHangXidLast[c] = (SInt32)xid;
+    gHangLastXid = (SInt32)xid;
+}
+
+// rm_run_rc_callback checks nv->rc_timer_enabled and returns at once while it is 0, as on Linux before the timer starts.
+// RM calls these from adapter init and shutdown; the tick (hangTick) is what actually runs the callbacks.
+extern "C" NvS32 NV_API_CALL nv_start_rc_timer(nv_state_t *nv)
+{
+    if (!nv || nvrmHangMode() < 1 || !nvrmHangRmCallbacks()) return 0;   // without nvrmhang: off, as the stub left it
+    if (nv->rc_timer_enabled) return -1;
+    nv->rc_timer_enabled = 1;
+    kprintf("NVRM-xnu: hang watch: the RM's once-a-second callbacks are on (GSP heartbeat, GPU on the bus, watchdog)\n");
+    return 0;
+}
+extern "C" NvS32 NV_API_CALL nv_stop_rc_timer(nv_state_t *nv)
+{
+    if (!nv || !nv->rc_timer_enabled) return -1;
+    nv->rc_timer_enabled = 0;
+    return 0;
+}
+
+void NVRM::hangStart()
+{
+    const int mode = nvrmHangMode();
+    if (mode < 1 || fHangCall) return;
+    if (!fHangLock) fHangLock = IOLockAlloc();
+    if (fHangLock) fHangCall = thread_call_allocate(&NVRM::hangTickFire, this);
+    if (!fHangLock || !fHangCall) { LOG("hang watch: could not be set up (out of memory) - nvrmhang=%d ignored", mode); return; }
+    fHangLim = nvrmHangDefaultLimits();
+    nvrmHangInit(&fHang, mode, nvrmHangNowMs());
+    setProperty("nvrm-hang", nvrmHangVerdictName(kHangOk));
+    LOG("hang watch: armed at level %d - stall after %u s without a finished composite (%u given up), %u restart(s) per boot",
+        mode, fHangLim.stallMs / 1000, fHangLim.stallTimeouts, mode >= kHangRestart ? fHangLim.maxRestarts : 0);
+    uint64_t d = 0; clock_interval_to_deadline(1000, kMillisecondScale, &d);
+    thread_call_enter_delayed(fHangCall, d);
+}
+
+// Bounded: the tick returns within one RM round (RM takes its locks conditionally there), and a restart thread that is
+// out is waited for up to 30 s before the adapter goes regardless (it holds a retain, so the object stays).
+void NVRM::hangStop()
+{
+    if (!fHangCall) return;
+    OSCompareAndSwap(0, 1, &fHangStopping);
+    thread_call_cancel(fHangCall);
+    while (!thread_call_free(fHangCall)) { thread_call_cancel(fHangCall); IOSleep(5); }
+    fHangCall = nullptr;
+    for (int i = 0; i < 600 && OSAddAtomic(0, &fHangActing); i++) IOSleep(50);
+    if (OSAddAtomic(0, &fHangActing)) LOG("hang watch: stop: a restart is still running after 30 s - going on");
+}
+
+void NVRM::hangTickFire(thread_call_param_t p0, thread_call_param_t)
+{
+    NVRM *s = (NVRM *)p0;
+    if (OSAddAtomic(0, &s->fHangStopping)) return;
+    s->hangTick();
+    if (OSAddAtomic(0, &s->fHangStopping)) return;
+    uint64_t d = 0; clock_interval_to_deadline(1000, kMillisecondScale, &d);
+    thread_call_enter_delayed(s->fHangCall, d);
+}
+
+// PCI config space and PMC_BOOT_0, with no RM call. All ones (or a zero BOOT_0) is a device that no longer answers: a
+// link that went down, a slot reset, a GPU that fell off the bus. Logged only when the answer changes.
+bool NVRM::hangBusAlive()
+{
+    const UInt16 vendor = fPCI ? fPCI->configRead16(0x00) : 0xffff;
+    UInt32 boot0 = 0xffffffffU;
+    if (vendor == 0x10de && fNv.bars[0].size >= 0x1000) {
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)fNv.bars[0].cpu_address, 0x1000, kIODirectionInOut);
+        IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : NULL;
+        if (map) boot0 = *(volatile UInt32 *)map->getVirtualAddress();
+        OSSafeReleaseNULL(map); OSSafeReleaseNULL(md);
+    }
+    const bool alive = vendor == 0x10de && boot0 != 0xffffffffU && boot0 != 0;
+    static int lastAlive = -1;
+    if (lastAlive != (int)alive) LOG("hang watch: bus probe: vendor 0x%04x, PMC_BOOT_0 0x%08x - %s", vendor, boot0, alive ? "the GPU answers" : "the GPU does NOT answer");
+    lastAlive = alive;
+    return alive;
+}
+
+void NVRM::hangTick()
+{
+    const uint64_t now = nvrmHangNowMs();
+    const bool running = fAdapter && !fShutdownHandled && OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
+    // 1. The RM's own once-a-second callbacks, as Linux's rc timer runs them. Not while an action is out (a restart closes
+    //    the RM gate) or the GPU is not running; the try-admission never parks this thread at the gate, and RM itself skips
+    //    the round when its locks are busy. A round slower than kUtilHangNs is a firmware that stopped answering.
+    if (running && fNv.rc_timer_enabled && !OSAddAtomic(0, &fHangActing)) {
+        int counted = 0;
+        if (nv_xnu_pm_try_enter(&counted)) {
+            const uint64_t t0 = mach_absolute_time();
+            const NV_STATUS st = rm_run_rc_callback(NULL, &fNv);
+            uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+            nv_xnu_pm_exit(counted);
+            if (ns > kUtilHangNs) OSIncrementAtomic(&fHangFwSlow);
+            if (st != NV_OK) OSIncrementAtomic(&fHangRcFail);   // the RM's sanity check failed: look at the bus
+        }
+    }
+    // 2. What was seen since the last tick, into the policy. Highest action wins (none < probe < fail safe < restart).
+    int act = kHangActNone;
+    #define HANG_TAKE(a) do { const int _a = (a); if (_a > act) act = _a; } while (0)
+    #define HANG_DRAIN(v) nvrmHangDrain(&(v))
+    IOLockLock(fHangLock);
+    if (now > fHang.nowMs) fHang.nowMs = now;
+    if (!running) {   // system sleep, or already lost: nothing is late while the GPU is not asked to work
+        fHang.lastProgressMs = now; fHang.timeoutsSinceProgress = 0;
+        HANG_DRAIN(fHangSurfTimeouts); HANG_DRAIN(fHangSurfDone);
+    }
+    const SInt32 inj = OSAddAtomic(0, &gHangInject);
+    if (inj && OSCompareAndSwap(inj, 0, &gHangInject)) {
+        LOG("hang watch: injected test %d (%s)", (int)inj, inj == 1 ? "a stall" : inj == 2 ? "a fatal Xid 120" : "two dead bus reads");
+        if (inj == 1) { fHang.lastProgressMs = now > fHangLim.stallMs ? now - fHangLim.stallMs : 0; fHang.timeoutsSinceProgress += fHangLim.stallTimeouts; }
+        if (inj == 2) HANG_TAKE(nvrmHangEvent(&fHang, &fHangLim, kHangEvXid, 120));
+        if (inj == 3) { HANG_TAKE(nvrmHangEvent(&fHang, &fHangLim, kHangEvBusDead, 0)); HANG_TAKE(nvrmHangEvent(&fHang, &fHangLim, kHangEvBusDead, 0)); }
+    }
+    for (int c = 0; c < 5; c++) {
+        SInt32 n = HANG_DRAIN(fHangXidCount[c]);
+        for (SInt32 i = 0; i < n && i < 64; i++) HANG_TAKE(nvrmHangEvent(&fHang, &fHangLim, kHangEvXid, (unsigned)fHangXidLast[c]));
+    }
+    for (SInt32 n = HANG_DRAIN(fHangSurfTimeouts), i = 0; i < n && i < 512; i++) HANG_TAKE(nvrmHangEvent(&fHang, &fHangLim, kHangEvSurfTimeout, 0));
+    if (HANG_DRAIN(fHangSurfDone)) HANG_TAKE(nvrmHangEvent(&fHang, &fHangLim, kHangEvSurfDone, 0));   // some progress this second
+    for (SInt32 n = HANG_DRAIN(fHangFwSlow), i = 0; i < n && i < 8; i++) HANG_TAKE(nvrmHangEvent(&fHang, &fHangLim, kHangEvFwSlow, 0));
+    if (HANG_DRAIN(fHangRcFail)) HANG_TAKE(kHangActProbeBus);
+    HANG_TAKE(nvrmHangTick(&fHang, &fHangLim, now));
+    if (act == kHangActProbeBus) {
+        act = kHangActNone;
+        if (running && !OSAddAtomic(0, &fHangActing)) {
+            IOLockUnlock(fHangLock);
+            const bool alive = hangBusAlive();
+            IOLockLock(fHangLock);
+            HANG_TAKE(nvrmHangEvent(&fHang, &fHangLim, alive ? kHangEvBusAlive : kHangEvBusDead, 0));
+            if (act == kHangActProbeBus) act = kHangActNone;   // looked again on the next tick
+        }
+    }
+    #undef HANG_TAKE
+    #undef HANG_DRAIN
+    const int verdict = fHang.verdict, logged = fHangLogged;
+    const unsigned lastXid = fHang.lastXid, late = fHang.timeoutsSinceProgress, restarts = fHang.restarts;
+    fHangLogged = verdict;
+    IOLockUnlock(fHangLock);
+    gHangVerdict = verdict;
+    if (verdict != logged) {
+        LOG("hang watch: %s - last Xid %u, composites given up since the last finished one %u, restarts %u, action: %s",
+            nvrmHangVerdictName(verdict), lastXid, late, restarts, nvrmHangActionName(act));
+        setProperty("nvrm-hang", nvrmHangVerdictName(verdict));
+    }
+    // 3. The action. The fail-safe makes no RM call and runs here; a restart runs on its own thread (it can take seconds).
+    if (act == kHangActFailSafe) hangFailSafe(verdict);
+    else if (act == kHangActRestart) {
+        thread_t th = THREAD_NULL;
+        OSCompareAndSwap(0, 1, &fHangActing);
+        retain();
+        if (kernel_thread_start(&NVRM::hangRecover, this, &th) == KERN_SUCCESS) thread_deallocate(th);
+        else {
+            release(); OSCompareAndSwap(1, 0, &fHangActing);
+            LOG("hang watch: could not start the restart thread - failing safe instead");
+            IOLockLock(fHangLock); nvrmHangEvent(&fHang, &fHangLim, kHangEvRestartFailed, 0); IOLockUnlock(fHangLock);
+            hangFailSafe(verdict);
+        }
+    }
+}
+
+// A restart is RM standby + resume: many RPCs to GSP-RM. On a GSP that is wedged but not yet marked fatal each of them
+// waits out its own timeout with the RM gate closed, and nothing can cut that short, so the restart is only tried when
+// the GPU answers on the bus and either the RM has already marked it for reset (its RPCs then fail at once with
+// NV_ERR_RESET_REQUIRED, _kgspRpcSanityCheck) or one firmware read comes back within kUtilHangNs.
+bool NVRM::hangPreflight(int verdict, const char **why)
+{
+    if (!hangBusAlive()) { *why = "the GPU does not answer on the bus"; return false; }
+    if (verdict == kHangFatal) return true;
+    if (!fUtilizationLock) { *why = "no firmware read available to test the GSP"; return false; }
+    NVRMUtilization sample = {}; sample.version = NVRM_UTILIZATION_ABI_VERSION;
+    int counted = 0;
+    if (!nv_xnu_pm_try_enter(&counted)) { *why = "the RM gate is closed"; return false; }
+    IOLockLock(fUtilizationLock);
+    const bool stopped = fUtilizationStopping;
+    const uint64_t t0 = mach_absolute_time();
+    const bool ok = !stopped && nvrm_query_utilization(fNv.gpu_id, &fUtilizationState, &sample);
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    IOLockUnlock(fUtilizationLock);
+    nv_xnu_pm_exit(counted);
+    if (stopped) { *why = "an earlier firmware read already hung"; return false; }
+    if (ns > kUtilHangNs) { *why = "the firmware read took longer than 500 ms"; return false; }
+    if (!ok) { *why = "the firmware read failed"; return false; }
+    return true;
+}
+
+void NVRM::hangRecover(void *p0, wait_result_t)
+{
+    NVRM *s = (NVRM *)p0;
+    IOLockLock(s->fHangLock);
+    const int verdict = s->fHang.verdict;
+    IOLockUnlock(s->fHangLock);
+    const char *why = "";
+    bool ok = false;
+    const uint64_t t0 = mach_absolute_time();
+    if (!s->fPmSerial) why = "no lock to serialise it with system sleep";
+    else {
+        IOLockLock(s->fPmSerial);   // a system sleep or wake arriving now waits in setPowerState until this is done
+        if (!s->fAdapter || OSAddAtomic(0, &s->fGpuPm) != kGpuPmRunning) why = "the GPU is not running (asleep or already lost)";
+        else if (s->hangPreflight(verdict, &why)) {
+            // NOT VALIDATED ON HARDWARE: the system-sleep path without the slot losing power. The "sleep #" and "wake #"
+            // lines that follow are this restart.
+            LOG("hang restart: %s - user channels stopped, RM standby, RM resume, channels restarted, heads re-lit", nvrmHangVerdictName(verdict));
+            s->fHangRestart = true;
+            s->gpuSuspend();
+            s->gpuResume();
+            s->fHangRestart = false;
+            ok = OSAddAtomic(0, &s->fGpuPm) == kGpuPmRunning;
+            why = ok ? "the GPU is running again" : "the GPU did not come back (marked lost by the resume)";
+        }
+        IOLockUnlock(s->fPmSerial);
+    }
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    LOG("hang restart: %s after %llu ms", why, ns / 1000000ull);
+    IOLockLock(s->fHangLock);
+    if (ok) s->fHang.nowMs = nvrmHangNowMs();
+    const int act = nvrmHangEvent(&s->fHang, &s->fHangLim, ok ? kHangEvRecovered : kHangEvRestartFailed, 0);
+    gHangVerdict = s->fHang.verdict;   // the next tick logs the change
+    IOLockUnlock(s->fHangLock);
+    if (ok) s->setProperty("nvrm-hang", "ok (after a restart)");
+    OSCompareAndSwap(1, 0, &s->fHangActing);
+    if (act == kHangActFailSafe) s->hangFailSafe(verdict);
+    s->release();   // the retain taken before the thread started
+    thread_terminate(current_thread());
+}
+
+// What a failed wake already does (gpuResume): the GPU is marked lost for the rest of this boot, so the utilization
+// sampler, NVRMGpuReady, the framebuffers, NVAccel's composite waits, system sleep and the shutdown quiesce all leave it
+// alone, and the RM (which on a fatal verdict has marked it for reset itself) answers what is still asked with errors.
+// The heads keep showing their last frame; there is no software path to put a new one there. The rest of macOS keeps
+// running, so SSH, an iGPU display if one is lit, and a clean restart still work.
+void NVRM::hangFailSafe(int verdict)
+{
+    const bool marked = OSCompareAndSwap(kGpuPmRunning, kGpuPmLost, &fGpuPm);
+    if (fUtilizationLock) { IOLockLock(fUtilizationLock); fUtilizationStopping = true; IOLockUnlock(fUtilizationLock); }
+    IOLockLock(fHangLock); nvrmHangGaveUp(&fHang); fHangLogged = kHangGaveUp; IOLockUnlock(fHangLock);
+    gHangVerdict = kHangGaveUp;
+    setProperty("nvrm-pm", "lost (hang watch)");
+    setProperty("nvrm-hang", nvrmHangVerdictName(kHangGaveUp));
+    if (marked) notifyFramebuffers(2);
+    LOG("hang watch: %s - the GPU is marked lost until the next restart (%s); macOS keeps running: restart it from the menu or over SSH",
+        nvrmHangVerdictName(verdict), marked ? "framebuffers told" : "it was already lost");
+}
+
 IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
     if (fn && fn->isEqualTo(NVRM_UTILIZATION_FN)) {
@@ -2610,12 +2959,19 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
         uint64_t utilNs = 0; absolutetime_to_nanoseconds(mach_absolute_time() - utilT0, &utilNs);
         if (ready && utilNs > kUtilHangNs) {
             fUtilizationStopping = true;
+            OSIncrementAtomic(&fHangFwSlow);   // nvrmhang: a slow firmware read asks for a bus probe
             LOG("utilization: a firmware read took %llu ms (limit %llu) - sampling stopped for this boot so the RM lock is not held again",
                 (unsigned long long)(utilNs / 1000000ull), (unsigned long long)(kUtilHangNs / 1000000ull));
         }
         IOLockUnlock(fUtilizationLock);
         nv_xnu_pm_exit(counted);
         return ok ? kIOReturnSuccess : (ready ? kIOReturnIOError : kIOReturnNotReady);
+    }
+    if (fn && fn->isEqualTo("NVRMHangSignal")) {   // NVAccel (nvrmhang): 1 a composite given up on, 2 one finished after that
+        if (nvrmHangMode() < 1 || !fHangCall) return kIOReturnUnsupported;
+        OSIncrementAtomic((uintptr_t)p1 == 2 ? &fHangSurfDone : &fHangSurfTimeouts);
+        // NotReady tells NVAccel the GPU is marked lost (a fail-safe or a failed wake): swaps stop waiting for composites.
+        return OSAddAtomic(0, &fGpuPm) == kGpuPmLost ? kIOReturnNotReady : kIOReturnSuccess;
     }
     if (fn && fn->isEqualTo("NVRMBootRaster")) {
         uint32_t *o4 = (uint32_t *)p1; if (!o4) return kIOReturnBadArgument;

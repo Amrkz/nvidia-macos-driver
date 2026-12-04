@@ -5049,14 +5049,17 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     bool isFree  = functionName && functionName->isEqualTo(NVRM_VRAM_FN_FREE);
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
         const uintptr_t st = (uintptr_t)param1;
+        // param2 non-null: NVRM's hang watch (nvrmhang=3) is restarting the GPU in place. The system is not going to
+        // sleep, so the next power-on is not a system wake and familyDidWake must not follow it.
+        const bool hangRestart = param2 != nullptr;
         if (st == 0) {
             if (fModeSet && fSurf) fHeadSlept = true;   // nvKmsSuspend shuts every head down
-            fSysSlept = true;                            // the next power-on is a system wake (familyDidWake)
-            FBLOG("GPU going to standby: head %u off with it", fHead);
+            if (!hangRestart) fSysSlept = true;          // the next power-on is a system wake (familyDidWake)
+            FBLOG("GPU going to standby%s: head %u off with it", hangRestart ? " for a hang restart" : "", fHead);
         } else if (st == 1) {
             if (fGpuWake) scheduleCall(fGpuWake, 0);
         } else {
-            FBLOG("GPU lost on wake: head %u stays dark (restart needed)", fHead);
+            FBLOG("GPU lost (a failed wake, or the hang watch gave up): head %u keeps its last frame, restart needed", fHead);
         }
         return kIOReturnSuccess;
     }
