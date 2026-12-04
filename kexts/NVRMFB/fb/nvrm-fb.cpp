@@ -49,6 +49,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 #include "nvrmfb_scanout_reserve.h"
 #include "nvrmfb_scaled_desktop.h"
 #include "nvrmfb_start_rate.h"
+#include "nvrmfb_native_rate.h"
 #include "nvrmfb_derived_rates.h"
 #include <IOKit/i2c/IOI2CInterface.h>
 #include "../nvrm_ddc_abi.h"
@@ -595,6 +596,10 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // the mode NVKMS validated for this display, kept when the boot pair takes the firmware's timing instead (applyMode)
     struct NvKmsKapiDisplayMode fKmsMode = {};
     bool fHaveKmsMode = false;
+    // nvfbhz / nvfbnative moved the start mode off the one the firmware runs: fFwMode is the firmware's timing (valid when
+    // fHaveFwMode), what the head really scans out until the first mode set succeeds. fNativeArg: nvfbnative=1 (nvrmfb_native_rate.h).
+    struct NvKmsKapiDisplayMode fFwMode = {};
+    bool fHaveFwMode = false, fStartPicked = false, fNativeArg = false;
     struct NvKmsKapiMemory *fMem = nullptr; struct NvKmsKapiSurface *fSurf = nullptr;
     void *fKva = nullptr; NvU64 fPhys = 0, fSize = 0; NvU32 fPitch = 0, fW = 0, fH = 0;
     NvU64 fScanLogPhys = 0; NvU32 fScanLogW = 0, fScanLogH = 0, fScanLogPitch = 0;  // last nvScanoutInfo answer logged
@@ -1494,10 +1499,15 @@ bool NVRMNVDAFramebuffer::kapiInit()
     }
     {   // boot-arg nvfbhz=N: start on the preferred raster's highest NVKMS-validated refresh rate <= N instead of the
         // EDID-preferred one, so WindowServer's first modeset is already that rate (nvrmfb_start_rate.h, issue #93).
-        UInt32 wantHz = 0;
-        if (PE_parse_boot_argn("nvfbhz", &wantHz, sizeof wantHz) && wantHz >= 24) {
-            const NvU64 pt = (NvU64)fMode.timings.hTotal * fMode.timings.vTotal;
-            const NvU32 prefHz = pt ? (NvU32)((fMode.timings.pixelClockHz + pt / 2) / pt) : 0;
+        // boot-arg nvfbnative=1 does the same without the number: the highest validated rate (nvfbhz=N then caps it).
+        // Both act on the start raster, which on the boot pair is the firmware's, and on every other display the
+        // EDID-preferred or largest one picked above; the raster itself is never changed here.
+        UInt32 wantHz = 0, nativeArg = 0;
+        const bool hzArg = PE_parse_boot_argn("nvfbhz", &wantHz, sizeof wantHz) && wantHz >= 24;
+        fNativeArg = PE_parse_boot_argn("nvfbnative", &nativeArg, sizeof nativeArg) && nativeArg;
+        wantHz = nvrmfb_start_cap(hzArg, wantHz, fNativeArg);
+        if (wantHz) {
+            const NvU32 prefHz = nvrmfb_timing_hz(fMode.timings.pixelClockHz, fMode.timings.hTotal, fMode.timings.vTotal);
             // On the heap: 256 modes are ~20 KB, and as locals they sat in kapiInit's frame on EVERY start (the compiler
             // reserves a block's locals for the whole function). kapiInit runs on IOConfigThread's 16 KB kernel stack:
             // as locals they overran it and the driver's start panicked in the stack probe.
@@ -1506,7 +1516,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
             if (!rates || !cand) {
                 if (rates) IOFree(rates, 256 * sizeof *rates);
                 if (cand) IOFree(cand, 256 * sizeof *cand);
-                FBLOG("nvfbhz=%u: no memory for the mode list; keeping the EDID-preferred rate", (unsigned)wantHz);
+                FBLOG("nvfbhz/nvfbnative (%u): no memory for the mode list; keeping the EDID-preferred rate", (unsigned)wantHz);
             } else {
             for (NvU32 i = 0; i < 256; i++) {
                 struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, preferred = NV_FALSE;
@@ -1514,16 +1524,20 @@ bool NVRMNVDAFramebuffer::kapiInit()
                 if (r < 0) break;
                 if (r == 0 || !valid) continue;
                 const struct NvKmsKapiDisplayModeTimings &k = m.timings;
-                if (k.hVisible != fMode.timings.hVisible || k.vVisible != fMode.timings.vVisible) continue;
-                if (k.flags.interlaced || k.flags.doubleScan || !k.pixelClockHz || k.hTotal <= k.hVisible || k.vTotal <= k.vVisible) continue;
-                const NvU64 tot = (NvU64)k.hTotal * k.vTotal;
-                rates[i] = (unsigned)((k.pixelClockHz + tot / 2) / tot); cand[i] = m;
+                if (!nvrmfb_timing_usable(k.hVisible, k.vVisible, k.hTotal, k.vTotal, k.pixelClockHz, k.flags.interlaced, k.flags.doubleScan,
+                                          fMode.timings.hVisible, fMode.timings.vVisible)) continue;
+                rates[i] = nvrmfb_timing_hz(k.pixelClockHz, k.hTotal, k.vTotal); cand[i] = m;
             }
             const unsigned pickHz = nvrmfb_start_rate(rates, 256, prefHz, wantHz);
             if (pickHz != prefHz)
-                for (unsigned i = 0; i < 256; i++) if (rates[i] == pickHz) { fMode = cand[i]; break; }
-            FBLOG("nvfbhz=%u: display 0x%x starts at %ux%u @%u Hz (EDID-preferred %u Hz)", (unsigned)wantHz, fDisplay,
-                  fMode.timings.hVisible, fMode.timings.vVisible, pickHz, (unsigned)prefHz);
+                for (unsigned i = 0; i < 256; i++) if (rates[i] == pickHz) {
+                    // the timing the head runs now, kept for applyMode: a refused mode set must fall back to it, not to the pick
+                    if (gBootHead >= 0 && fDisplay == gBootDpy && (int)fHead == gBootHead) { fFwMode = fMode; fHaveFwMode = true; }
+                    fMode = cand[i]; fStartPicked = true; break;
+                }
+            FBLOG("%s=%u: display 0x%x starts at %ux%u @%u Hz (EDID-preferred %u Hz)%s", fNativeArg && !hzArg ? "nvfbnative" : "nvfbhz",
+                  fNativeArg && !hzArg ? 1u : (unsigned)wantHz, fDisplay, fMode.timings.hVisible, fMode.timings.vVisible, pickHz,
+                  (unsigned)prefHz, fStartPicked ? "" : " -- unchanged");
             IOFree(rates, 256 * sizeof *rates); IOFree(cand, 256 * sizeof *cand);
             }
         }
@@ -3161,7 +3175,11 @@ bool NVRMNVDAFramebuffer::applyMode()
         hr->modeSetConfig.mode = fKmsMode;
         nvu_zero(rep, sizeof *rep);
         ok = submitConfig(cfg, rep, NV_TRUE, true);
-        if (ok) fMode = fKmsMode;
+        if (ok) {
+            fMode = fKmsMode;
+            // nvfbhz / nvfbnative: the head runs the fallback now, and the boot mode WindowServer is told about is what it runs
+            if (fStartPicked) { fBootMode = fMode; FBLOG("applyMode: the start rate was refused; the head runs %u mHz", (unsigned)fMode.timings.refreshRate); }
+        }
     }
     // Then keep the mode the firmware is already scanning out and only put our surface on the head: a flip, no mode set.
     // KAPI takes the flip path only when no head in the request changes mode, activity or displays, so the request holds
@@ -3172,6 +3190,9 @@ bool NVRMNVDAFramebuffer::applyMode()
         cfg->headsMask = 1u << fHead;
         nvrmHeadConfigBaseline(hr, fGammaOn && fGamma ? olutFromGamma() : NULL);
         hr->modeSetConfig.bActive = NV_TRUE; hr->modeSetConfig.numDisplays = 1; hr->modeSetConfig.displays[0] = fDisplay;
+        // The flip leaves the head on the firmware's timing. With nvfbhz / nvfbnative fMode is the refused start rate: from
+        // here on it is the firmware's, so the mode WindowServer sees is the one the panel really shows.
+        if (fStartPicked && fHaveFwMode) { fMode = fFwMode; fBootMode = fMode; }
         hr->modeSetConfig.mode = fMode;
         lr->config.surface = fSurf; lr->config.srcWidth = (NvU16)fW; lr->config.srcHeight = (NvU16)fH;
         lr->config.dstWidth = (NvU16)fRasterW; lr->config.dstHeight = (NvU16)fRasterH;
@@ -4571,8 +4592,11 @@ IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
         // without ValidForHiRes, scaled modes stay out of the public mode list and HiDPI "looks like" sizes never show (#354)
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag
             | (scaled ? kDisplayModeNotPresetFlag | kDisplayModeValidForHiResFlag : 0);
-        if (!scaled && d.horizontalActive == fBootW && d.verticalActive == fBootH)
-            info->flags |= (fTransform ? 0 : kDisplayModeNativeFlag) | kDisplayModeDefaultFlag;
+        if (!scaled && d.horizontalActive == fBootW && d.verticalActive == fBootH) {
+            info->flags |= fTransform ? 0 : kDisplayModeNativeFlag;
+            // nvfbnative=1: only the rate the head starts at is "default" (nvrmfb_native_rate.h); otherwise every rate is
+            if (nvrmfb_default_flag(1, dtIsBootRaster(d), fNativeArg)) info->flags |= kDisplayModeDefaultFlag;
+        }
         info->imageWidth = fEdidMmW; info->imageHeight = fEdidMmH;
         return kIOReturnSuccess;
     }
