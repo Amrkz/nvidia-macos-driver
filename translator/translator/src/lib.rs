@@ -1914,6 +1914,40 @@ pub fn with_parse_cache<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    static UNRESOLVED_RESOURCE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` as the plugin's last resort for a module every other attempt refused only because a texture or sampler
+/// operand stayed an unresolved pointer: such a texture's calls fold to zero (an absent texture reads as zero, as Metal
+/// defines it) and such a sampler reads the synthesized default sampler, instead of refusing the module. A refusal ends in
+/// a failed `newLibrary`, and Chrome's GPU process treats a failed ANGLE program build as a lost context and exits (code
+/// 8704), taking every tab's WebGL with it; one draw that samples black is the smaller harm. Off otherwise, so no module
+/// that translates on its own, or on the inline retry, changes.
+pub fn with_unresolved_resource_fallback<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNRESOLVED_RESOURCE_FALLBACK.with(|c| c.set(false));
+        }
+    }
+    UNRESOLVED_RESOURCE_FALLBACK.with(|c| c.set(true));
+    let _reset = Reset;
+    f()
+}
+
+#[doc(hidden)]
+pub fn unresolved_resource_fallback_on() -> bool {
+    UNRESOLVED_RESOURCE_FALLBACK.with(|c| c.get())
+}
+
+/// The refusals the last resort (`with_unresolved_resource_fallback`) may lift: a texture placeholder whose store was
+/// not forwarded, and a sampler pointer whose state was not recovered.
+pub fn is_unresolved_resource_refusal(error: &str) -> bool {
+    error.contains("the texture operand is a pointer placeholder for a field of a local object")
+        || error.contains("sampler operand is a pointer whose exact sampler state was not recovered")
+}
+
 pub(crate) fn argument_buffer_samplers_on() -> bool {
     ARGBUF_SAMPLERS.with(|c| c.get())
         || matches!(std::env::var("NVMTL_ARGBUF_SAMPLERS").as_deref(), Ok("1"))

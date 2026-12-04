@@ -614,7 +614,7 @@ pub(in crate::passes) fn valid_sampler_value(
         return Err("air.sample_texture sampler operand is not a sampler".into());
     }
 
-    if !ctx.read_sampler_values.contains(&samp) {
+    if !ctx.read_sampler_values.contains(&samp) && !crate::unresolved_resource_fallback_on() {
         return Err(
             "sampler operand is a pointer whose exact sampler state was not recovered".into(),
         );

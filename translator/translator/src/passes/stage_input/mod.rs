@@ -947,7 +947,19 @@ pub(super) fn build_stage_input(
             // variable. One `[N x sampler]` variable at the first binding compiled, but on NVK its
             // element 1 read past that count-1 binding and sampled with the wrong sampler (GPU
             // probe 10-28: linear sampler in slot 1 returned the nearest result).
-            let array_count = declared_count.filter(|count| *count > 1);
+            //
+            // `array<sampler, 1>` is still an array: ANGLE declares a GLSL `sampler3D` (and other samplers it keeps in a
+            // texture environment) as `array<sampler, 1>`, which arrives byval as `[1 x ptr addrspace(2)]` and is read
+            // through a constant element load. Taken for a plain sampler, that load was a pointer no pass resolved and
+            // the shader was refused ("sampler operand is a pointer whose exact sampler state was not recovered"),
+            // which killed Chrome's GPU process on WebGL volume rendering. A one-element array whose LLVM type agrees
+            // takes the element path; its single variable sits at the same binding a plain sampler would. (The
+            // metadata reader reports no count for a count of 1, so the parameter's own type decides.)
+            let one_element_array = declared_count.is_none()
+                && ptr_pointee(&defs, *pty)
+                    .and_then(|pointee| array_type(&defs, pointee))
+                    .is_some_and(|(_, length)| length == 1);
+            let array_count = declared_count.filter(|count| *count > 1).or(one_element_array.then_some(1));
             if let Some(count) = array_count {
                 let pointee = ptr_pointee(&defs, *pty).ok_or_else(|| {
                     format!("sampler array parameter {pid} type {pty} is not a pointer")

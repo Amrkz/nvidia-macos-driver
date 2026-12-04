@@ -211,10 +211,42 @@ fn translate_one_here(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
     metal2vulkan::with_parse_cache(|| translate_with_pointer_retry(ll, |ll| translate_one_as_written(ll, st)))
 }
 
-// Keep the same translation options on both attempts. In particular, the
-// sampler-specialized path must retain pixel coordinates and A8 outputs.
+// Every attempt below failed only because a texture or sampler operand stayed an unresolved pointer: the module gets one
+// last translation in which such a texture folds to zero and such a sampler reads the default sampler, on the inlined and
+// forwarded text first, then as written. A refused module fails the app's newLibrary, and Chrome's GPU process takes a
+// failed ANGLE program build for a lost context and exits (code 8704), dropping WebGL in every tab; a draw that samples
+// black is the smaller harm. The refusal is still printed, so the shader can be found and fixed properly.
+// NVMTL_NO_RESOURCE_FALLBACK=1 keeps the refusal, for an A/B.
 fn translate_with_pointer_retry(
     ll: &str, translate: impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let e = match translate_with_pointer_retry_inner(ll, &translate) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    let off = std::env::var("NVMTL_NO_RESOURCE_FALLBACK").is_ok_and(|v| !v.is_empty() && v != "0");
+    if off || !metal2vulkan::is_unresolved_resource_refusal(&e) {
+        return Err(e);
+    }
+    let inlined = metal2vulkan::inline_and_forward_object_fields(ll);
+    let mut last = String::new();
+    for text in inlined.as_deref().into_iter().chain(std::iter::once(ll)) {
+        match metal2vulkan::with_unresolved_resource_fallback(|| translate(text)) {
+            Ok(v) => {
+                eprintln!("nvmtl_translate: translated with an unresolved texture/sampler (it samples zero or the default \
+                           sampler) instead of failing the library: {e}");
+                return Ok(v);
+            }
+            Err(e2) => last = e2,
+        }
+    }
+    Err(format!("{e}; last resort with unresolved textures folded: {last}"))
+}
+
+// Keep the same translation options on both attempts. In particular, the
+// sampler-specialized path must retain pixel coordinates and A8 outputs.
+fn translate_with_pointer_retry_inner(
+    ll: &str, translate: &impl Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     match translate(ll) {
         Ok(v) => Ok(v),
@@ -1437,5 +1469,103 @@ mod ffi_guard_tests {
             assert!(rc == 0 || rc == -1, "translate returned {rc}");
             if rc == 0 { nvmtl_translate_free(out, len); }
         }
+    }
+}
+
+#[cfg(test)]
+mod texture_through_local_struct_tests {
+    use super::*;
+
+    const ANGLE_VOLUME: &str = include_str!("../../translator/tests/fixtures/texfield/angle_volume_texture_env.ll");
+    const SAMPLER_FROM_BUFFER: &str = include_str!("../../translator/tests/fixtures/texfield/sampler_read_from_buffer.ll");
+
+    fn validate(spv: &[u8]) {
+        let words: Vec<u32> = spv.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        use spirv_tools::val::Validator;
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(&words, None).expect("spirv-val");
+    }
+
+    // The shader of Chrome's 2026-12-05 GPU process exit (8704) goes through the plugin's own entry path.
+    #[test]
+    fn chromes_volume_shader_translates_through_the_plugin_path() {
+        let spv = translate_one(ANGLE_VOLUME, Stage::Fragment).expect("the WebGL volume shader must translate");
+        validate(&spv);
+    }
+
+    // A module every attempt refuses only for an unresolved sampler/texture gets the last resort instead of an error.
+    #[test]
+    fn an_unresolved_resource_refusal_ends_in_the_last_resort_not_an_error() {
+        let refusal = "air.sample_texture_2d.v4f32: the texture operand is a pointer placeholder for a field of a local \
+                       object whose store was not forwarded to the load";
+        let attempts = std::cell::Cell::new(0);
+        let spv = translate_with_pointer_retry(SAMPLER_FROM_BUFFER, |ll| {
+            attempts.set(attempts.get() + 1);
+            if metal2vulkan::unresolved_resource_fallback_on() {
+                translate_one_as_written(ll, Stage::Fragment)
+            } else {
+                Err(refusal.to_string())
+            }
+        })
+        .expect("the last resort must translate");
+        validate(&spv);
+        assert!(attempts.get() >= 2, "the ordinary attempts ran first");
+        assert!(!metal2vulkan::unresolved_resource_fallback_on());
+    }
+
+    // NVMTL_FAILED_AIR_DIR=<the plugin's failed-air folder> cargo test --release -- --ignored replay_failed_air: every
+    // kept fragment/vertex module goes through the plugin path again, and the ones that still fail are listed.
+    #[test]
+    #[ignore]
+    fn replay_failed_air() {
+        let Some(dir) = std::env::var_os("NVMTL_FAILED_AIR_DIR") else { return };
+        let mut failed = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("folder") {
+            let path = entry.expect("entry").path();
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let stage = match text.lines().next().unwrap_or("") {
+                h if h.contains("(fragment)") => Stage::Fragment,
+                h if h.contains("(vertex)") => Stage::Vertex,
+                h if h.contains("(kernel)") => Stage::Kernel,
+                _ => continue,
+            };
+            match translate_one(&text, stage) {
+                Ok(spv) => { validate(&spv); eprintln!("OK    {}", path.display()); }
+                Err(e) => { eprintln!("FAIL  {}: {}", path.display(), &e[..e.len().min(300)]); failed.push(path); }
+            }
+        }
+        eprintln!("{} still refused", failed.len());
+    }
+
+    const TARAHEEB_STAGE: &str = include_str!("../../translator/tests/fixtures/texfield/taraheeb_stage_shadow_fc.ll");
+
+    // The module Taraheeb's stage.html makes Chrome build, with the function constants Chrome gave it, through the same
+    // export the plugin calls (nvmtl_translate_fc).
+    #[test]
+    fn taraheebs_shadow_shader_translates_through_the_function_constant_export() {
+        let ll = std::ffi::CString::new(TARAHEEB_STAGE).unwrap();
+        let stage = std::ffi::CString::new("fragment").unwrap();
+        let indices = [2u32, 4, 5];
+        let sizes = [1u32, 1, 1];
+        let values: [[u8; 1]; 3] = [[1], [1], [0]];
+        let payloads: Vec<*const u8> = values.iter().map(|v| v.as_ptr()).collect();
+        let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
+        let mut err = [0 as c_char; 4096];
+        let rc = nvmtl_translate_fc(ll.as_ptr(), stage.as_ptr(), indices.as_ptr(), sizes.as_ptr(), payloads.as_ptr(), 3,
+                                    &mut out, &mut len, err.as_mut_ptr(), err.len());
+        assert_eq!(rc, 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+        let spv = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        nvmtl_translate_free(out, len);
+        validate(&spv);
+        let asm = metal2vulkan::disassemble(&spv).expect("disassemble");
+        let samples = asm.lines().filter(|l| l.contains("OpImageSample")).count();
+        eprintln!("taraheeb stage shadow shader: {} bytes, {samples} image samples", spv.len());
+        assert!(samples >= 17, "the PCF shadow taps are sampled, not folded away: {samples}");
+    }
+
+    // Any other refusal still fails: the last resort is only for unresolved textures and samplers.
+    #[test]
+    fn other_refusals_are_not_hidden() {
+        let r = translate_with_pointer_retry(SAMPLER_FROM_BUFFER, |_| Err("native emitter: something else".to_string()));
+        assert_eq!(r.unwrap_err(), "native emitter: something else");
     }
 }

@@ -167,6 +167,7 @@ fn refuse_texture_from_unforwarded_field(
         return Ok(());
     };
     if !loses_data_when_absent
+        || crate::unresolved_resource_fallback_on()
         || !ctx
             .emit_sidecar
             .local_pointer_field_loads
