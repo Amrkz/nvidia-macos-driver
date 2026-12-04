@@ -24,7 +24,7 @@ KARG=(--allow-missing-kdk); [ -f "$K" ] && KARG+=(--kernel "$K")
 KB=/System/Library/KernelCollections/BootKernelExtensions.kc
 KS=/System/Library/KernelCollections/SystemKernelExtensions.kc
 BK=""; LOCKDIR=/Library/NullMoth/install.lock; LOCK_HELD=0; LOCK_RELEASE_OK=1; LOCK_ID=""
-INSTALLING=0; NEWKC=""; STAGE=""
+INSTALLING=0; NEWKC=""; STAGE=""; ATMP=""
 release_install_lock() {
   if [ "$LOCK_HELD" = 1 ] && [ "$LOCK_RELEASE_OK" = 1 ]; then
     if [ -z "$LOCK_ID" ] || [ -L "$LOCKDIR" ] || [ ! -d "$LOCKDIR" ] ||
@@ -45,7 +45,10 @@ rollback_install() {
   # An audio-only install changed the audio kext and the collection and nothing else, so only those go back. The marker
   # in the backup says so to a later process that recovers a stale guard: the full restore below deletes the GPU bundles,
   # the firmware and the cached accelerators, which an audio-only backup never held.
-  if [ "$AUDIO_ONLY" = 1 ] || [ -f "$BK/audio-only" ]; then
+  # Only the marker decides, never this run's --audio-only: an --audio-only run that recovers an interrupted FULL install
+  # would otherwise restore the audio kext alone and leave the new GPU bundles running against the old kexts. The
+  # audio-only install writes the marker before it changes any file, and a failure before that point rolls nothing back.
+  if [ -f "$BK/audio-only" ]; then
     [ -z "$NEWKC" ] || rm -f "$NEWKC" || failed=1
     rm -rf "$EXT/NMXAudio.kext" || failed=1
     [ ! -e "$BK/NMXAudio.kext" ] || ditto "$BK/NMXAudio.kext" "$EXT/NMXAudio.kext" || failed=1
@@ -138,7 +141,8 @@ backup_copy() {
     die "back up $component"
   fi
 }
-finish_install() { [ -z "$STAGE" ] || rm -rf "$STAGE"; release_install_lock; }
+# ATMP is the audio-only install's preflight directory: its success and check paths remove it, a failed install did not
+finish_install() { [ -z "$STAGE" ] || rm -rf "$STAGE"; [ -z "$ATMP" ] || rm -rf "$ATMP"; release_install_lock; }
 trap finish_install EXIT
 trap 'die "installer interrupted (signal HUP)"' HUP
 trap 'die "installer interrupted (signal INT)"' INT
@@ -277,7 +281,7 @@ if [ "$AUDIO_ONLY" = 1 ]; then
     || die "no HD Audio controller (PCI class 0403) on this PC, so there is nothing for the audio driver to attach to. No changes made"
   [ -f "$HERE/Library/Extensions/NMXAudio.kext/Contents/MacOS/NMXAudio" ] || die "this package carries no audio driver. No changes made"
   KEXTS="NMXAudio"
-  T=$(mktemp -d /var/tmp/nullmoth.XXXX) && [ -n "$T" ] && mkdir -p "$T/repo" || die "create private preflight directory"
+  T=$(mktemp -d /var/tmp/nullmoth.XXXX) && ATMP=$T && [ -n "$T" ] && mkdir -p "$T/repo" || die "create private preflight directory"
   for x in "$EXT"/*.kext; do [ -d "$x" ] || continue; n=$(basename "$x" .kext); [ "$n" = NMXAudio ] || cp -R "$x" "$T/repo/" || die "stage installed $n"; done
   cp -R "$HERE/Library/Extensions/NMXAudio.kext" "$T/repo/" || die "copy NMXAudio"
   chown -R root:wheel "$T/repo" && chmod -R go-w "$T/repo" || die "preflight kext permissions"
@@ -598,6 +602,10 @@ step "6b. falling back to the previous driver if this one cannot start"
 # from this install's backup and restarts once. It removes itself as soon as the new driver has shown its display
 # (nullmoth-nv-ok), so nothing keeps running on a Mac where the update worked. A fresh install has no previous driver to
 # go back to: the guard still keeps the Mac usable, and nothing is restored.
+# The job starts at launch, before the NVIDIA kexts load. The counter alone cannot tell a driver on its second try (NVRM
+# has already raised the count to 2 for this very start) from one the guard turned off, so the job waits for the kernel's
+# own answer for this boot (nullmoth-guard-off-this-boot on the registry root, nvrm_off.h) and restores only on "off".
+# If the driver never gives an answer within 2 minutes, the count decides as it always did.
 nvram -d 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-nv-starts 2>/dev/null || true
 nvram -d 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-nv-ok 2>/dev/null || true
 LG=/Library/NullMoth/lastgood.sh; LGP=/Library/LaunchDaemons/com.nullmoth.lastgood.plist
@@ -612,9 +620,25 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 BK='$BK'; LOG=/Library/NullMoth/lastgood.log; V=7C436110-AB2A-4BBB-A880-FE41995C9F82
 # no launchctl bootout here: booting out the running job kills this script before it can restart the Mac (10-17 test)
 done_job() { rm -f /Library/LaunchDaemons/com.nullmoth.lastgood.plist /Library/NullMoth/lastgood.sh; }
-if nvram \$V:nullmoth-nv-ok >/dev/null 2>&1; then echo "\$(date) the new driver brought its display up; keeping it" >> \$LOG; done_job; exit 0; fi
-v=\$(nvram \$V:nullmoth-nv-starts 2>/dev/null | cut -f2)
-case "\$v" in %0[2-9a-f]|%[1-9a-f]?) ;; *) exit 0;; esac
+good_start() { nvram \$V:nullmoth-nv-ok >/dev/null 2>&1 && { echo "\$(date) the new driver brought its display up; keeping it" >> \$LOG; done_job; exit 0; }; }
+# The kernel decides once per boot, when NVRM first probes the card, and keeps the answer on the registry root (a boolean:
+# Yes = the guard keeps the driver off this boot). Nothing printed means it has not decided yet.
+guard_off() { ioreg -l -w0 2>/dev/null | sed -n 's/.*"nullmoth-guard-off-this-boot" = \([A-Za-z0-9]*\).*/\1/p' | head -1; }
+good_start
+w=0; g=""
+while [ "\$w" -lt 24 ]; do
+  g=\$(guard_off)
+  [ -z "\$g" ] || break
+  sleep 5; w=\$((w + 1)); good_start
+done
+case "\$g" in
+  Yes|true|1) ;;
+  No|false|0) echo "\$(date) the new driver is on its try this boot (the guard has not turned it off); keeping the fallback for the next start" >> \$LOG; exit 0;;
+  *) echo "\$(date) the kernel gave no answer within 2 minutes; deciding from the start count" >> \$LOG
+     v=\$(nvram \$V:nullmoth-nv-starts 2>/dev/null | cut -f2)
+     case "\$v" in %0[2-9a-f]|%[1-9a-f]?) ;; *) exit 0;; esac;;
+esac
+good_start
 [ -d "\$BK/NVRM.kext" ] || { echo "\$(date) the driver turned itself off but its backup \$BK is gone" >> \$LOG; done_job; exit 0; }
 echo "\$(date) the new driver did not bring the display up twice; restoring the previous driver from \$BK" >> \$LOG
 for k in $KEXTS; do rm -rf "$EXT/\$k.kext"; [ ! -e "\$BK/\$k.kext" ] || ditto "\$BK/\$k.kext" "$EXT/\$k.kext"; done
@@ -625,7 +649,7 @@ rm -rf /Library/NullMoth/kexts "$FW"
 # the previous driver may be one that reads the old location
 [ ! -d "\$BK/nvfw" ] || ! mkdir -m 0755 "$FWOLD" 2>/dev/null || ditto "\$BK/nvfw" "$FWOLD"
 if [ -f "\$BK/AuxiliaryKernelExtensions.kc" ]; then cp -p "\$BK/AuxiliaryKernelExtensions.kc" "$KC"; else rm -f "$KC"; fi
-[ ! -f "\$BK/os-major" ] || cp -p "\$BK/os-major" /Library/NullMoth/os-major
+if [ -f "\$BK/os-major" ]; then cp -p "\$BK/os-major" /Library/NullMoth/os-major; else rm -f /Library/NullMoth/os-major; fi
 if [ -f "\$BK/driver-version" ]; then cp -p "\$BK/driver-version" /Library/NullMoth/driver-version; else rm -f /Library/NullMoth/driver-version; fi
 nvram -d \$V:nullmoth-nv-starts 2>/dev/null
 echo "previous" > /Library/NullMoth/driver-restored
