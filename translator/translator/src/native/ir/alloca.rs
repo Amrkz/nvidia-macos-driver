@@ -2,6 +2,7 @@ use super::*;
 
 impl LlModule {
     pub(in crate::native) fn infer_local_alloca_pointees(&mut self) {
+        let mut byte_param_views: Vec<((String, String), LlType)> = Vec::new();
         for f in &self.functions {
             let allocas = self.local_allocas(f);
             if allocas.is_empty() {
@@ -155,6 +156,53 @@ impl LlModule {
                 }
             }
 
+            // A helper that reads the local through a byte pointer (`gep i8, ptr %param, i64 %dynamic`), directly or
+            // further down its own calls, needs the same byte storage a byte GEP in this function would get. Without
+            // it the helper's byte offsets index the local's declared struct as member numbers (the iOS Simulator's
+            // ASTC decoder reads its `union { uint4 }` block through `const uchar *`: "struct member index must be an
+            // OpConstant").
+            for inst in f.carrier_insts() {
+                let Some(call) = inst.call().as_deref() else {
+                    continue;
+                };
+                for (index, arg) in call.args.iter().enumerate() {
+                    let LlValue::Local(arg_name) = &arg.value else {
+                        continue;
+                    };
+                    let Some(root) = alias_roots.get(arg_name) else {
+                        continue;
+                    };
+                    if !allocas.contains_key(root) {
+                        continue;
+                    }
+                    let mut visited = HashSet::default();
+                    let mut path = Vec::new();
+                    if self.param_reaches_byte_gep(&call.callee, index, &mut visited, &mut path) {
+                        sources.entry(root.clone()).or_default().insert(LlType::Int(8));
+                        // The helpers on the way see the same bytes: their parameter's pointee becomes the byte array
+                        // too, so a typed GEP inside them is lowered as a byte offset into it (as it is for the local
+                        // itself) instead of as a member path into a struct the storage no longer has.
+                        let declared = &allocas[root];
+                        if let Some((size, _)) = self.native_memcpy_type_size_align(declared) {
+                            if let Ok(size) = u32::try_from(size) {
+                                for (func, param) in path {
+                                    let key = (func, param);
+                                    let same_size = self.ptr_pointees.get(&key).is_none_or(|ty| {
+                                        !self.is_pure_byte_image(ty)
+                                            && self.native_memcpy_type_size_align(ty).map(|(s, _)| s)
+                                                == Some(u64::from(size))
+                                    });
+                                    if same_size && !self.type_contains_pointer(declared) {
+                                        byte_param_views
+                                            .push((key, LlType::Array(Box::new(LlType::Int(8)), size)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             for (name, seen) in sources {
                 let Some(original) = allocas.get(&name) else {
                     continue;
@@ -221,6 +269,102 @@ impl LlModule {
                     }
                 }
             }
+        }
+        for (key, ty) in byte_param_views {
+            self.ptr_pointees.insert(key, ty);
+        }
+    }
+
+    /// Whether parameter `index` of `callee` is used as a byte address: a GEP whose source element is `i8` (or an
+    /// array of `i8`) is based on it, through identity bitcasts, GEPs and phis, in `callee` or in a function it
+    /// passes the pointer to. `visited` bounds recursion.
+    fn param_reaches_byte_gep(
+        &self,
+        callee: &str,
+        index: usize,
+        visited: &mut HashSet<(String, usize)>,
+        path: &mut Vec<(String, String)>,
+    ) -> bool {
+        if !visited.insert((callee.to_string(), index)) || visited.len() > 64 {
+            return false;
+        }
+        let Some(g) = self.functions.iter().find(|g| g.name == callee) else {
+            return false;
+        };
+        let Some((param, _)) = g.params.get(index) else {
+            return false;
+        };
+        path.push((callee.to_string(), param.clone()));
+        let mut derived: HashSet<String> = HashSet::default();
+        derived.insert(param.clone());
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for inst in g.carrier_insts() {
+                if let Some((res, base)) = inst.identity_ptr_bitcast() {
+                    if derived.contains(base) && derived.insert(res.to_string()) {
+                        changed = true;
+                    }
+                    continue;
+                }
+                let Some(res) = &inst.result else {
+                    continue;
+                };
+                if let Some(gep) = &inst.gep() {
+                    // Only byte GEPs keep pointing into the caller's local as raw bytes. A typed GEP selects a member
+                    // (a byte-array member is indexed as its own type), so what the helper does past it is not a byte
+                    // view of the whole local.
+                    if let LlValue::Local(base) = &gep.base.value {
+                        if derived.contains(base)
+                            && self.is_byte_gep_source(&gep.source_ty)
+                            && derived.insert(res.clone())
+                        {
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(incoming) = inst.phi_values() {
+                    let mut incoming = incoming;
+                    if incoming.any(|v| matches!(v, LlValue::Local(n) if derived.contains(n.as_str())))
+                        && derived.insert(res.clone())
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for inst in g.carrier_insts() {
+            if let Some(gep) = &inst.gep() {
+                if let LlValue::Local(base) = &gep.base.value {
+                    if derived.contains(base) {
+                        if self.is_byte_gep_source(&gep.source_ty) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if let Some(call) = inst.call().as_deref() {
+                for (i, arg) in call.args.iter().enumerate() {
+                    if matches!(&arg.value, LlValue::Local(n) if derived.contains(n)) {
+                        let mark = path.len();
+                        if self.param_reaches_byte_gep(&call.callee, i, visited, path) {
+                            return true;
+                        }
+                        path.truncate(mark);
+                    }
+                }
+            }
+        }
+        path.pop();
+        false
+    }
+
+    fn is_byte_gep_source(&self, ty: &LlType) -> bool {
+        match self.resolve_known_type(ty) {
+            LlType::Int(8) => true,
+            LlType::Array(elem, _) => *elem == LlType::Int(8),
+            _ => false,
         }
     }
 
