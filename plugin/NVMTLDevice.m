@@ -1068,6 +1068,17 @@ static id nvmtl_refuse_before_init(id obj)
     NSString *marketing = (cut.location != NSNotFound) ? [full substringToIndex:cut.location] : full;
     return [NSString stringWithFormat:@"%@ (NVMTL over %@)", marketing, full];
 }
+// productName / familyName: the MTLIOAccelDevice base answers an empty string for a third-party bundle. Xcode's GPU report,
+// Instruments and the Simulator's GPU list read them beside -name; Apple's own drivers fill both. The marketing name only,
+// without the "(NVMTL over ...)" suffix -name carries, so nothing that matches on -name changes.
+- (NSString *)productName {
+    static int vk = 0; if (!vk) { vk = 1; nvmtl_vk_init(); }
+    const char *vkname = nvmtl_vk_device_name();
+    NSString *full = [NSString stringWithUTF8String:(vkname ? vkname : "NVIDIA GPU")];
+    NSRange cut = [full rangeOfString:@" (NVK "];
+    return (cut.location != NSNotFound) ? [full substringToIndex:cut.location] : full;
+}
+- (NSString *)familyName { return [self vendorName]; }
 - (id<MTLCommandQueue>)newCommandQueue { return [self newCommandQueueWithMaxCommandBufferCount:64]; }
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n {
     if (nvmtl_vk_init()) { nvlog("newCommandQueue: Vulkan/NVK is down — no queue"); return nil; }
@@ -2976,6 +2987,10 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     if (nvmtl_mfx_profile_depth && (NSInteger)f >= 1001 && (NSInteger)f <= 1009) return NO;
     switch ((NSInteger)f) {
         case MTLGPUFamilyMac2: case MTLGPUFamilyCommon1: case MTLGPUFamilyCommon2: case MTLGPUFamilyCommon3: return YES;
+        // MTLGPUFamilyMacCatalyst1/2 are the Mac Catalyst names of Mac1/Mac2 (deprecated aliases, same feature tables). Apple's
+        // Intel and AMD drivers answer YES to both; answering NO made a Catalyst ("iPad app on Mac") build that still checks
+        // them take its no-Metal / reduced path on this card while the same build runs fully on the Intel GPU.
+        case 4001 : case 4002 : return YES;   // MTLGPUFamilyMacCatalyst1, MTLGPUFamilyMacCatalyst2
         case 2001 : return YES;
         case 5001 : { struct nvmtl_caps c = { 0, 0 }; return nvmtl_claim_metal3(&c) ? YES : NO; }   // MTLGPUFamilyMetal3
         case 5002 : { struct nvmtl_caps c = { 0, 0 }; return nvmtl_claim_metal3(&c) && nvmtl_m4_enabled() ? YES : NO; }   // MTLGPUFamilyMetal4: the Metal 4 command model in NVMTLMetal4.m, on top of Metal 3
