@@ -401,10 +401,16 @@ pub fn spirv_val_bytes(spv: &[u8], _tmp: &Path) -> Result<(), String> {
         .chunks_exact(4)
         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
         .collect();
-    spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+    let result = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
         .validate(&words, None)
         .map(|_| ())
-        .map_err(|e| format!("spirv-val: {e}"))
+        .map_err(|e| format!("spirv-val: {e}"));
+    if result.is_err() {
+        if let Some(path) = std::env::var_os("NVMTL_DUMP_INVALID_SPV") {
+            let _ = std::fs::write(path, spv);
+        }
+    }
+    result
 }
 
 /// Assembles SPIR-V text in this process with the SPIRV-Tools library, for Vulkan 1.2. No external program runs and no file is
