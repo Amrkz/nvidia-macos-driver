@@ -2231,8 +2231,8 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
     @synchronized (fn) {
         if (fn->_airNames) return fn->_airNames;
         NSMutableDictionary *args = [NSMutableDictionary new], *members = [NSMutableDictionary new], *types = [NSMutableDictionary new];
-        NSMutableDictionary *plain = [NSMutableDictionary new];
-        fn->_airNames = @{ @"args": args, @"members": members, @"types": types, @"plain": plain };
+        NSMutableDictionary *plain = [NSMutableDictionary new], *texAccess = [NSMutableDictionary new];
+        fn->_airNames = @{ @"args": args, @"members": members, @"types": types, @"plain": plain, @"texaccess": texAccess };
         NSString *ll = fn->_air, *fname = fn->_fname;
         if (!ll.length || !fname.length) return fn->_airNames;
         NSMutableDictionary *nodes = [NSMutableDictionary new];
@@ -2263,6 +2263,13 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
             else continue;
             NSInteger loc = nvmtl_air_i32_after(line, @"air.location_index");
             NSString *name = nvmtl_air_quoted_after(line, @"air.arg_name", 0);
+            // access::write and access::read_write both become a Vulkan storage image, so the translator's reflection
+            // cannot tell them apart; the AIR argument node can. Recorded before the name check: Core Image's generated
+            // kernels carry no air.arg_name.
+            if (loc >= 0 && [kind isEqualToString:@"texture"])
+                texAccess[[NSString stringWithFormat:@"texture:%ld", (long)loc]] =
+                    [line rangeOfString:@"!\"air.read_write\""].location != NSNotFound ? @"read_write"
+                  : [line rangeOfString:@"!\"air.write\""].location != NSNotFound ? @"write" : @"read";
             if (loc < 0 || !name) continue;
             NSString *k = [NSString stringWithFormat:@"%@:%ld", kind, (long)loc];
             args[k] = name;

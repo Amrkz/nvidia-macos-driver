@@ -2750,7 +2750,13 @@ NSArray<NVMTLArgument *> *nvmtl_arguments_for_function(NVMTLFunction *fn)
             } else if ([kind isEqualToString:@"Texture"] || [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImage"]) {
                 NVMTLArgument *a = [NVMTLTextureArgument new]; a->_type = MTLBindingTypeTexture; a->_index = idx; a->_active = nvmtl_binding_active(b);
                 a->_name = names[@"args"][[NSString stringWithFormat:@"texture:%lu", (unsigned long)idx]] ?: [NSString stringWithFormat:@"texture%lu", (unsigned long)idx];
-                a->_access = [kind isEqualToString:@"StorageImage"] ? MTLBindingAccessReadWrite : nvmtl_access_for(b[@"access"]);
+                // A storage image is access::write or access::read_write; only the AIR says which. Reporting a write-only
+                // texture as read-write made Metal's API Validation abort on a texture created with usage ShaderWrite
+                // ("reads texture ... whose usage (0x02) doesn't specify MTLTextureUsageShaderRead"), which Core Image's
+                // ci_affine_clamp_to_alpha does on every run.
+                a->_access = ![kind isEqualToString:@"StorageImage"] ? nvmtl_access_for(b[@"access"])
+                           : [names[@"texaccess"][[NSString stringWithFormat:@"texture:%lu", (unsigned long)idx]] isEqual:@"write"]
+                             ? MTLBindingAccessWriteOnly : MTLBindingAccessReadWrite;
                 a->_texType = nvmtl_textype_for_shape(b[@"texture_shape"]);
                 // The AIR type name says what MTLArgument does: depth2d/depthcube/... is a depth texture, <uint>/<int>/<half>
                 // the component type. Apple's GL picks a texture unit's sampler type from these two: with isDepthTexture NO
@@ -8953,11 +8959,11 @@ __attribute__((constructor)) static void nvmtl_adopt_debug_layer_protocols(void)
         return;
     Protocol *p = objc_getProtocol("MTLTextureImplementation");
     if (p && class_addProtocol([NVMTLTexture class], p)) nvlog("debug layer: NVMTLTexture adopts MTLTextureImplementation");
-    // Shader Validation (MTL_SHADER_VALIDATION=1, or Xcode's METAL_DEVICE_WRAPPER_TYPE 4/5) recompiles every shader with
-    // checks that compare raw GPU addresses. The translator lowers pointers logically, so the checks cannot work: they
-    // report nothing, and the last 256 bytes of a bound buffer are not written (measured: 64 of 1,048,576 floats in a
-    // plain compute kernel, at any grid shape). Metal reads the setting before this plugin loads, so it cannot be turned
-    // off from here; say so once instead of returning wrong results silently.
+    // Shader Validation (MTL_SHADER_VALIDATION=1, or Xcode's METAL_DEVICE_WRAPPER_TYPE 4/5) does not work on this driver.
+    // Measured: a kernel writing 960 floats past the end of its buffer completes with no error and no log, and a plain
+    // kernel leaves the last 256 bytes of its buffer unwritten (64 of 1,048,576 floats, at any grid shape). Probable
+    // cause: the checks use raw GPU addresses, while the translator lowers pointers logically ((ulong)ptr reads 0).
+    // Metal reads the setting before this plugin loads, so it cannot be turned off from here; say so once instead.
     const char *wt = getenv("METAL_DEVICE_WRAPPER_TYPE");
     if (nvmtl_env_on("MTL_SHADER_VALIDATION") || (wt && (atoi(wt) & 4)))
         fprintf(stderr, "NVMTL: Metal Shader Validation is not supported on this GPU driver: its checks report nothing and "
