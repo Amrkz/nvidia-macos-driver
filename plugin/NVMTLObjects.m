@@ -8953,4 +8953,13 @@ __attribute__((constructor)) static void nvmtl_adopt_debug_layer_protocols(void)
         return;
     Protocol *p = objc_getProtocol("MTLTextureImplementation");
     if (p && class_addProtocol([NVMTLTexture class], p)) nvlog("debug layer: NVMTLTexture adopts MTLTextureImplementation");
+    // Shader Validation (MTL_SHADER_VALIDATION=1, or Xcode's METAL_DEVICE_WRAPPER_TYPE 4/5) recompiles every shader with
+    // checks that compare raw GPU addresses. The translator lowers pointers logically, so the checks cannot work: they
+    // report nothing, and the last 256 bytes of a bound buffer are not written (measured: 64 of 1,048,576 floats in a
+    // plain compute kernel, at any grid shape). Metal reads the setting before this plugin loads, so it cannot be turned
+    // off from here; say so once instead of returning wrong results silently.
+    const char *wt = getenv("METAL_DEVICE_WRAPPER_TYPE");
+    if (nvmtl_env_on("MTL_SHADER_VALIDATION") || (wt && (atoi(wt) & 4)))
+        fprintf(stderr, "NVMTL: Metal Shader Validation is not supported on this GPU driver: its checks report nothing and "
+                        "shaders can leave the end of a buffer unwritten. Turn it off (Xcode: Scheme > Run > Diagnostics).\n");
 }
