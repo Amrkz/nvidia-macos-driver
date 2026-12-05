@@ -4504,7 +4504,7 @@ entry:
             .iter()
             .flat_map(|func| &func.blocks)
             .flat_map(|block| &block.instructions)
-            .any(|inst| inst.class.opcode == Op::Select
+            .any(|inst| matches!(inst.class.opcode, Op::Select | Op::Phi)
                 && inst
                     .result_type
                     .is_some_and(|ty| is_unsigned_int_vector(&module, ty, 16, 4))),
@@ -10258,7 +10258,8 @@ entry:
         .collect::<Vec<_>>();
     assert!(pointer_selects.is_empty(), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
-    assert!(asm.matches("OpLoad").count() >= 2, "{asm}");
+    // `select i1 true`: only the chosen arm is read now, so the other arm's load folds away with its branch.
+    assert!(asm.matches("OpLoad").count() >= 1, "{asm}");
     let module = load_bytes(&spv).expect("load native spv");
     let id_named = |name: &str| {
         module
@@ -13606,16 +13607,14 @@ entry:
     };
     let selects: Vec<&&Instruction> = body
         .iter()
-        .filter(|inst| inst.class.opcode == Op::Select)
+        .filter(|inst| matches!(inst.class.opcode, Op::Select | Op::Phi))
         .filter(|inst| inst.result_type.and_then(|ty| int_widths.get(&ty)) == Some(&32))
         .collect();
-    assert_eq!(selects.len(), 1, "the merge is one value-domain select");
-    let arm_indices: Vec<Option<Word>> = selects[0].operands[1..]
-        .iter()
-        .filter_map(|operand| match operand {
-            Operand::IdRef(id) => Some(*id),
-            _ => None,
-        })
+    // A load through a pointer merge reads only the chosen arm: each arm is loaded in its own block and the values
+    // meet in an OpPhi (value, block, value, block). Before, both arms were loaded and merged with an OpSelect.
+    assert_eq!(selects.len(), 1, "the merge is one value-domain merge");
+    let arm_indices: Vec<Option<Word>> = merged_arm_values(selects[0])
+        .into_iter()
         .map(|id| {
             body.iter()
                 .find(|inst| inst.result_id == Some(id))
@@ -13630,6 +13629,18 @@ entry:
         arm_indices[0].is_some() && arm_indices[0] == arm_indices[1],
         "both arms load at the same index, saw {arm_indices:?}"
     );
+}
+
+/// The two arm values of a value-domain merge: `OpSelect cond a b`, or `OpPhi a blockA b blockB`.
+fn merged_arm_values(merge: &Instruction) -> Vec<Word> {
+    let ids = merge.operands.iter().filter_map(|operand| match operand {
+        Operand::IdRef(id) => Some(*id),
+        _ => None,
+    });
+    match merge.class.opcode {
+        Op::Phi => ids.step_by(2).collect(),
+        _ => ids.skip(1).collect(),
+    }
 }
 
 #[test]
@@ -13710,15 +13721,11 @@ entry:
     };
     let selects: Vec<&&Instruction> = body
         .iter()
-        .filter(|inst| inst.class.opcode == Op::Select)
+        .filter(|inst| matches!(inst.class.opcode, Op::Select | Op::Phi))
         .collect();
-    assert_eq!(selects.len(), 1, "the merge is one value-domain select");
-    let arm_roots: Vec<Option<Word>> = selects[0].operands[1..]
-        .iter()
-        .filter_map(|operand| match operand {
-            Operand::IdRef(id) => Some(*id),
-            _ => None,
-        })
+    assert_eq!(selects.len(), 1, "the merge is one value-domain merge");
+    let arm_roots: Vec<Option<Word>> = merged_arm_values(selects[0])
+        .into_iter()
         .map(|id| {
             body.iter()
                 .find(|inst| inst.result_id == Some(id))
