@@ -8,21 +8,30 @@ It is **not affiliated with or endorsed by NullMoth**. The changes here are for 
 
 | Branch | Status |
 |---|---|
-| [`amr/stable`](https://github.com/Amrkz/nvidia-macos-driver/tree/amr/stable) (default) | NullMoth 3.2 plus only the proven fix below. |
+| [`amr/stable`](https://github.com/Amrkz/nvidia-macos-driver/tree/amr/stable) (default) | NullMoth 3.2 plus the proven fixes: #5 below, and the Simulator / Xcode fixes of [`fix/simulator-xcode`](https://github.com/Amrkz/nvidia-macos-driver/tree/fix/simulator-xcode). |
+| [`fix/simulator-xcode`](https://github.com/Amrkz/nvidia-macos-driver/tree/fix/simulator-xcode) | **Proven, installed, and tested** on an RTX 5060 against the same Mac booted on Intel UHD 630. iOS Simulator ASTC textures (crash, then GPU fault), the Simulator's black home-screen wallpaper, and Xcode's Metal debug layers. Translator tests: the new ones fail without the fix and pass with it; of 160 real shaders, all that translated before translate byte-identically. |
 | [`fix/translator-texfield`](https://github.com/Amrkz/nvidia-macos-driver/tree/fix/translator-texfield) | **#5 Translator texture-in-struct.** Proven, installed, and tested. Fixes a WebGL / Three.js shadow-shader crash (texture-env fields stored through a cast, and a one-element sampler array). |
 | [`improve/hang-recovery`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/hang-recovery) | **#2 Hang recovery.** Experimental / untested. Opt-in GPU hang watch (`nvrmhang=1..3`). Changes the kernel driver. |
 | [`improve/igpu-proxy-auto`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/igpu-proxy-auto) | **#4 iGPU auto-switch.** Experimental / untested. `nvfbigpu=2` can hand the desktop to the motherboard output when the cable is on that port. |
 | [`improve/gen3-hang`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/gen3-hang) | **#1 PCIe link watch.** Experimental / untested. Diagnostic logging and optional `-nvrmaspmoff`. Does not make Gen 3 reliable by itself. |
 | [`improve/native-hz-boot`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/native-hz-boot) | **#3 Native Hz at boot.** Experimental / untested. `nvfbnative=1` starts the display at its highest validated refresh rate. |
-| [`improve/catalyst-families`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/catalyst-families) | **#6 Catalyst GPU families.** Experimental / untested. Reports Mac Catalyst GPU families and fills `productName` / `familyName`. |
+| [`improve/catalyst-families`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/catalyst-families) | **#6 Catalyst GPU families.** Not needed: Apple's own Intel UHD 630 driver on the same Mac also answers NO for the Mac Catalyst families, so NullMoth's answer already matches. Kept for reference only. |
 | [`fix/boot-recovery-lastgood`](https://github.com/Amrkz/nvidia-macos-driver/tree/fix/boot-recovery-lastgood) | **Boot-recovery `install.sh` fix.** Experimental / untested. Makes last-good / rollback wait for the kernel's guard answer. |
 
 `main` tracks upstream NullMoth 3.2 and has no local changes.
 
 Board-specific notes for an MSI B365M PRO-VDH (i7-9700K, UHD 630, RTX 5060) are in [docs/MSI-B365M-PRO-VDH.md](docs/MSI-B365M-PRO-VDH.md).
 
-## Installing #5 (high level)
+## Installing the translator and plugin fixes (high level)
 
-Fix #5 changes the shader translator only. After you rebuild it, replace `libnvmtl_translate.dylib` inside `/Library/GPUBundles/NVMTLDriver.bundle` (back up the original first). It does not replace kexts or touch the EFI. A reboot is usually unnecessary; quit and reopen apps that were using the GPU.
+These change the shader translator (`libnvmtl_translate.dylib`) and the Metal plugin (`NVMTLDriver`) only. They do not replace kexts or touch the EFI.
+
+1. Build: `translator/wrapper` (`cargo build --release`) for the translator; the plugin with the normal NullMoth build.
+2. Back up the whole bundle first: `sudo ditto /Library/GPUBundles/NVMTLDriver.bundle ~/NVMTLDriver.bundle.backup`.
+3. Work on a copy, replace the file(s) in `Contents/MacOS/`, then **re-sign the bundle**, or macOS refuses to load it:
+   `sudo codesign --force -s - --deep NVMTLDriver.bundle` and check with `codesign --verify --deep --strict NVMTLDriver.bundle`.
+4. Swap the copy in with one `mv` (root-owned, `root:wheel`). Quit and reopen the apps (and the Simulator) that use the GPU; no reboot is needed.
+
+Undo: put the backed-up bundle back the same way.
 
 **Use at your own risk.** After a NullMoth update, check whether this fix still applies, or whether upstream already shipped an equivalent change.

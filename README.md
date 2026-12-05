@@ -14,6 +14,9 @@ noncommercial [license](LICENSE). This fork is **not affiliated with or endorsed
 | Problem on stock 3.2 | Fix |
 |---|---|
 | WebGL pages in Chrome (anything drawn through ANGLE, e.g. three.js scenes) don't render on the GPU, so Chrome falls back to software graphics. A test 3D scene ran at about **1 fps**. | The shader translator now handles two shader patterns ANGLE produces: textures stored inside a struct, and one-element sampler arrays. With the fix, the same scene runs at about **96 to 124 fps** on the RTX. |
+| iOS Simulator: any app that uploads an **ASTC texture** crashes (SIGFPE), and once the decoder was translated, real ASTC data **faulted the GPU** and left the Simulator with no Metal device. | The translator converts Apple's Simulator ASTC decoder (a local `union { uint4 }` read through a byte pointer), and a load through `select(c, p, q)` now reads only the chosen pointer: Apple's decoder computes a pointer 16 KB before its table (4 GB away) for the arm it does not choose. Result in the Simulator: `maxDiffVsImageIO 0`, same as Intel. |
+| iOS Simulator: the **home-screen wallpaper is black** (and the poster extension crashes in a loop). | The wallpaper shader picks one of four textures through a select tree and a phi; the translator now types and legalizes that merge (phi of descriptor-array indices). The Simulator wallpaper now draws like it does on Intel. |
+| Xcode's **Metal debug layers** (API validation, GPU capture) fail on NVMTL. | The plugin lets the debug layers run, reports `access::write` textures as write-only, and says once that Shader Validation is not supported (it also crashes on Apple's own Intel driver here). |
 
 **Experimental, on their own branches (built, not yet tested on hardware):**
 
