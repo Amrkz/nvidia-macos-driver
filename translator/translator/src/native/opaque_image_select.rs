@@ -53,9 +53,99 @@ struct NestedPhiPlan {
     consumers: Vec<NestedPhiConsumer>,
 }
 
+/// An OpSelect or OpPhi whose values are all the same texture, sampler or sampled-image type takes that type.
+///
+/// The IR selects textures as `ptr addrspace(1)`. When the arms are entry parameters that are only later replaced by
+/// textures loaded from an argument-buffer array (the iOS Simulator's wallpaper shader `space::rasterizeBackgroundFragment`
+/// picks one of four gobo textures this way), the merge kept the pointer type it was emitted with, the sample's
+/// OpSampledImage was inconsistent, and the whole shader was refused, so the Simulator's wallpaper stayed black.
+/// Retyped, the merge is an ordinary opaque-image select that the passes below legalize. Repeats until nothing
+/// changes, so nested selects (select of a select) settle too. `NVMTL_NO_OPAQUE_MERGE_RETYPE=1` turns it off.
+pub(super) fn retype_opaque_value_merges(module: &mut Module) -> bool {
+    if std::env::var_os("NVMTL_NO_OPAQUE_MERGE_RETYPE").is_some() {
+        return false;
+    }
+    let opaque_types: HashSet<Word> = module
+        .types_global_values
+        .iter()
+        .filter(|inst| {
+            matches!(
+                inst.class.opcode,
+                Op::TypeImage | Op::TypeSampler | Op::TypeSampledImage
+            )
+        })
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    let pointer_types: HashSet<Word> = module
+        .types_global_values
+        .iter()
+        .filter(|inst| inst.class.opcode == Op::TypePointer)
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    if opaque_types.is_empty() {
+        return false;
+    }
+    let mut changed_any = false;
+    loop {
+        let value_types: HashMap<Word, Word> = module
+            .all_inst_iter()
+            .filter_map(|inst| Some((inst.result_id?, inst.result_type?)))
+            .collect();
+        let mut changed = false;
+        for inst in module
+            .functions
+            .iter_mut()
+            .flat_map(|function| function.blocks.iter_mut())
+            .flat_map(|block| block.instructions.iter_mut())
+        {
+            let values: Vec<Word> = match inst.class.opcode {
+                Op::Select => inst.operands[1..]
+                    .iter()
+                    .filter_map(|operand| match operand {
+                        Operand::IdRef(id) => Some(*id),
+                        _ => None,
+                    })
+                    .collect(),
+                Op::Phi => inst
+                    .operands
+                    .iter()
+                    .step_by(2)
+                    .filter_map(|operand| match operand {
+                        Operand::IdRef(id) => Some(*id),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => continue,
+            };
+            let Some(result_type) = inst.result_type else { continue };
+            if !pointer_types.contains(&result_type) || values.len() < 2 {
+                continue;
+            }
+            let arm_types: Vec<Option<Word>> = values.iter().map(|id| value_types.get(id).copied()).collect();
+            let Some(Some(first)) = arm_types.first().copied() else { continue };
+            if opaque_types.contains(&first) && arm_types.iter().all(|ty| *ty == Some(first)) {
+                inst.result_type = Some(first);
+                changed = true;
+            }
+        }
+        if !changed {
+            return changed_any;
+        }
+        changed_any = true;
+    }
+}
+
 pub(super) fn construct_opaque_image_selects(module: &mut Module) -> bool {
     let array_changed = rewrite_runtime_array_image_selects(module);
-    construct_opaque_image_merges(module) || array_changed
+    let merged = construct_opaque_image_merges(module);
+    // Only what the rewrites above left alone: merges still typed as pointers although their values are textures.
+    if !retype_opaque_value_merges(module) {
+        return merged || array_changed;
+    }
+    rewrite_runtime_array_image_selects(module);
+    rewrite_runtime_array_image_phis(module);
+    construct_opaque_image_merges(module);
+    true
 }
 
 /// One arm of an image select that resolves to `OpLoad (OpAccessChain base indices...)`.
@@ -203,6 +293,185 @@ fn rewrite_runtime_array_image_selects(module: &mut Module) -> bool {
     }
     // A nested select that only fed the rewritten one is dead now; an image-typed select must not
     // survive, used or not.
+    super::constfold::dce_preserving(module, &HashSet::default());
+    true
+}
+
+/// The OpPhi counterpart of `rewrite_runtime_array_image_selects`: an image-typed OpPhi whose incoming values all load
+/// through access chains into the same descriptor array becomes OpPhis of the indices, then one access chain and one
+/// load after the block's phis. Vulkan does not allow an image-typed OpPhi either. The iOS Simulator's wallpaper shader
+/// (`space::rasterizeBackgroundFragment`) picks its gobo texture with a select tree on one path and a single texture on
+/// the other, and merges the two in a phi.
+fn rewrite_runtime_array_image_phis(module: &mut Module) -> bool {
+    if std::env::var_os("NVMTL_NO_ARRAY_IMAGE_PHI").is_some() {
+        return false;
+    }
+    let type_defs: HashMap<Word, Instruction> = module
+        .types_global_values
+        .iter()
+        .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction.clone())))
+        .collect();
+    let mut value_types: HashMap<Word, Word> = module
+        .types_global_values
+        .iter()
+        .filter_map(|instruction| Some((instruction.result_id?, instruction.result_type?)))
+        .collect();
+    let nonuniform_ids: HashSet<Word> = module
+        .annotations
+        .iter()
+        .filter(|instruction| {
+            instruction.class.opcode == Op::Decorate
+                && instruction.operands.get(1) == Some(&Operand::Decoration(Decoration::NonUniform))
+        })
+        .filter_map(|instruction| match instruction.operands.first() {
+            Some(Operand::IdRef(id)) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut next_id = module.header.as_ref().map(|header| header.bound).unwrap_or(0);
+    let mut new_nonuniform: Vec<Word> = Vec::new();
+    let mut changed = false;
+    for func in module.functions.iter_mut() {
+        let mut defs: HashMap<Word, Instruction> = type_defs.clone();
+        for parameter in &func.parameters {
+            if let (Some(id), Some(ty)) = (parameter.result_id, parameter.result_type) {
+                value_types.insert(id, ty);
+            }
+        }
+        for instruction in func.blocks.iter().flat_map(|block| block.instructions.iter()) {
+            if let Some(id) = instruction.result_id {
+                defs.insert(id, instruction.clone());
+                if let Some(ty) = instruction.result_type {
+                    value_types.insert(id, ty);
+                }
+            }
+        }
+        for block in func.blocks.iter_mut() {
+            let phi_count = block
+                .instructions
+                .iter()
+                .take_while(|instruction| instruction.class.opcode == Op::Phi)
+                .count();
+            let mut new_phis: Vec<Instruction> = Vec::new();
+            let mut after_phis: Vec<Instruction> = Vec::new();
+            let mut kept_phis: Vec<Instruction> = Vec::new();
+            for phi in block.instructions[..phi_count].iter() {
+                let (Some(result), Some(image_ty)) = (phi.result_id, phi.result_type) else {
+                    kept_phis.push(phi.clone());
+                    continue;
+                };
+                if !is_image_type(&type_defs, image_ty) {
+                    kept_phis.push(phi.clone());
+                    continue;
+                }
+                let incoming: Option<Vec<(Word, Word)>> = phi
+                    .operands
+                    .chunks(2)
+                    .map(|pair| match pair {
+                        [Operand::IdRef(value), Operand::IdRef(label)] => Some((*value, *label)),
+                        _ => None,
+                    })
+                    .collect();
+                let Some(incoming) = incoming.filter(|incoming| incoming.len() >= 2) else {
+                    kept_phis.push(phi.clone());
+                    continue;
+                };
+                let mut out = Vec::new();
+                let mut visiting = HashSet::default();
+                let leaves: Option<Vec<ArrayImageLeaf>> = incoming
+                    .iter()
+                    .map(|(value, _)| {
+                        let def = defs.get(value)?;
+                        (def.class.opcode == Op::Load).then_some(())?;
+                        fold_array_image_select(
+                            *value,
+                            &type_defs,
+                            &defs,
+                            &value_types,
+                            &nonuniform_ids,
+                            &mut visiting,
+                            &mut next_id,
+                            &mut out,
+                            &mut new_nonuniform,
+                        )
+                    })
+                    .collect();
+                let Some(leaves) = leaves else {
+                    kept_phis.push(phi.clone());
+                    continue;
+                };
+                let first = &leaves[0];
+                let same_array = leaves.iter().all(|leaf| {
+                    leaf.base == first.base
+                        && leaf.pointer_ty == first.pointer_ty
+                        && leaf.indices.len() == first.indices.len()
+                });
+                let index_types: Option<Vec<Word>> =
+                    first.indices.iter().map(|id| value_types.get(id).copied()).collect();
+                let Some(index_types) = index_types.filter(|types| {
+                    same_array
+                        && leaves.iter().all(|leaf| {
+                            leaf.indices
+                                .iter()
+                                .zip(types.iter())
+                                .all(|(id, ty)| value_types.get(id) == Some(ty))
+                        })
+                }) else {
+                    kept_phis.push(phi.clone());
+                    continue;
+                };
+                let nonuniform = leaves.iter().any(|leaf| leaf.nonuniform);
+                let mut indices = Vec::with_capacity(index_types.len());
+                for (position, ty) in index_types.iter().enumerate() {
+                    let merged = fresh(&mut next_id);
+                    let mut operands = Vec::with_capacity(incoming.len() * 2);
+                    for (leaf, (_, label)) in leaves.iter().zip(incoming.iter()) {
+                        operands.push(Operand::IdRef(leaf.indices[position]));
+                        operands.push(Operand::IdRef(*label));
+                    }
+                    new_phis.push(Instruction::new(Op::Phi, Some(*ty), Some(merged), operands));
+                    value_types.insert(merged, *ty);
+                    if nonuniform {
+                        new_nonuniform.push(merged);
+                    }
+                    indices.push(merged);
+                }
+                let chain = fresh(&mut next_id);
+                let mut operands = vec![Operand::IdRef(first.base)];
+                operands.extend(indices.iter().map(|id| Operand::IdRef(*id)));
+                after_phis.push(Instruction::new(Op::AccessChain, Some(first.pointer_ty), Some(chain), operands));
+                after_phis.push(Instruction::new(Op::Load, Some(image_ty), Some(result), vec![Operand::IdRef(chain)]));
+                if nonuniform {
+                    new_nonuniform.push(chain);
+                    new_nonuniform.push(result);
+                }
+                changed = true;
+            }
+            if new_phis.is_empty() {
+                continue;
+            }
+            let rest: Vec<Instruction> = block.instructions.drain(phi_count..).collect();
+            block.instructions.clear();
+            block.instructions.extend(kept_phis);
+            block.instructions.extend(new_phis);
+            block.instructions.extend(after_phis);
+            block.instructions.extend(rest);
+        }
+    }
+    if !changed {
+        return false;
+    }
+    for id in new_nonuniform {
+        module.annotations.push(Instruction::new(
+            Op::Decorate,
+            None,
+            None,
+            vec![Operand::IdRef(id), Operand::Decoration(Decoration::NonUniform)],
+        ));
+    }
+    if let Some(header) = module.header.as_mut() {
+        header.bound = next_id;
+    }
     super::constfold::dce_preserving(module, &HashSet::default());
     true
 }
