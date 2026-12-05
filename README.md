@@ -1,3 +1,15 @@
+> **About this fork (Amrkz/nvidia-macos-driver).** This is a personal, noncommercial fork of
+> [NullMoth](https://github.com/nullmoth/nvidia-macos-driver). It is not affiliated with or endorsed by NullMoth.
+>
+> **Why it exists:** the fixes here were written with AI assistance. NullMoth's [contribution rules](CONTRIBUTING.md)
+> close AI-written pull requests and issues, so these fixes can't go upstream. This fork keeps them public under the
+> same [license](LICENSE) for anyone running the driver, especially on an RTX 5060 with an MSI B365M board.
+>
+> - Default branch `amr/stable` = NullMoth 3.2 + the WebGL/ANGLE translator fix (tested). Other fixes sit on their own
+>   branches, marked untested.
+> - Details, branch status and install notes: [FORK.md](FORK.md). Board guide: [docs/MSI-B365M-PRO-VDH.md](docs/MSI-B365M-PRO-VDH.md).
+> - Please report problems with these changes here, not to NullMoth.
+
 # NullMoth NVIDIA Driver for macOS
 
 A Metal driver for NVIDIA GeForce cards on macOS 15 Sequoia (Intel Macs and OpenCore PCs). It is open source; the
