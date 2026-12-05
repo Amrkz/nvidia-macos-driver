@@ -296,6 +296,12 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
 @interface NVMTLFunction () { @public NSString *_label; } @end
+// Metal's debug layers (API validation, GPU capture, shader validation) ask an encoder for its command buffer after
+// -endEncoding and expect nil, as Apple's _MTLCommandEncoder answers. These two encoders keep _cb after endEncoding.
+@interface NVMTLRenderCommandEncoder () { @public BOOL _encEnded; } @end
+@interface NVMTLComputeCommandEncoder () { @public BOOL _encEnded; } @end
+// the Apple twin function -libraryData was borrowed from; kept so the pointer stays valid as long as this function lives
+@interface NVMTLFunction () { @public id _twinForLibraryData; } @end
 // machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise
 @interface NVMTLFunction () { @public id _sassKernel; } @end
 @interface NVMTLLibrary () { @public NSString *_label; } @end

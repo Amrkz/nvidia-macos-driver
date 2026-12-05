@@ -1813,6 +1813,9 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
 - (NSUInteger)arrayLength { uint32_t l = _parent ? _viewSlices : ([self nvi]->layers ?: 1), t = (uint32_t)[self textureType]; return t == 6 ? l / 6 : (t == 1 || t == 3 || t == 8) ? l : 1; }
 - (NSUInteger)sampleCount { return [self nvi]->samples > 1 ? [self nvi]->samples : 1; }
 - (MTLTextureType)textureType { return (MTLTextureType)(_parent ? _viewType : [self nvi]->mtl_type); }
+// SPI on _MTLTexture: faces per slice. API validation multiplies the slice count by it; the stub's 0 failed every render
+// pass ("the texture at attachment 0 has only 0 slices").
+- (NSUInteger)numFaces { MTLTextureType t = [self textureType]; return (t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray) ? 6 : 1; }
 - (MTLPixelFormat)pixelFormat { return _fmt ? _fmt : MTLPixelFormatRGBA8Unorm; }
 - (IOSurfaceRef)iosurface { return _shareable ? NULL : _surf; }
 - (NSUInteger)iosurfacePlane { return _plane; }
@@ -2375,6 +2378,25 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
     }
 }
 @implementation NVMTLFunction
+// SPI on _MTLFunction: the parsed library container. Metal's MTLLoader dereferences it whenever a debug layer builds a
+// pipeline (GPU frame capture: SaveMTLComputePipelineReflection; shader validation: loadDynamicLibrariesForFunction), and
+// the forwarding stub's NULL crashed the process there (SIGSEGV in LoaderContext::load). Answer with the Apple twin's
+// function, the same twin the linker path already builds from this library's container; nothing calls this otherwise.
+- (void *)libraryData {
+    id twinFn;
+    @synchronized (self) {
+        if (!_twinForLibraryData && _lib && _fname.length) {
+            id dev = (id)gNVMTLMainDevice;
+            id twin = [dev respondsToSelector:@selector(nvmtlAppleTwinOf:)] ? ((id (*)(id, SEL, id))objc_msgSend)(dev, @selector(nvmtlAppleTwinOf:), _lib) : nil;
+            NSError *e = nil;
+            id f = !twin ? nil : (_fcv ? [twin newFunctionWithName:_fname constantValues:(MTLFunctionConstantValues *)_fcv error:&e] : [twin newFunctionWithName:_fname]);
+            if (!f) nvlog("libraryData: no Apple twin function for %s (%s) - answering NULL", _fname.UTF8String, twin ? (e.localizedDescription.UTF8String ?: "not in the twin") : "no twin library");
+            _twinForLibraryData = f;
+        }
+        twinFn = _twinForLibraryData;
+    }
+    return (twinFn && [twinFn respondsToSelector:@selector(libraryData)]) ? ((void *(*)(id, SEL))objc_msgSend)(twinFn, @selector(libraryData)) : NULL;
+}
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
     static char key;
     NSDictionary *cached = objc_getAssociatedObject(self, &key);
@@ -4724,7 +4746,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     [self nvmtlBeginVisibility];
 }
 - (void)endEncoding {
-    _cb->_nEnd++;
+    _cb->_nEnd++; _encEnded = YES;
     _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
     [self nvmtlCloseVisibility];
@@ -5195,8 +5217,10 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
 // -commandBuffer is SPI on Apple's encoders (_MTLCommandEncoder), not in the MTLCommandEncoder protocol, but apps call it:
 // Hades asks every render encoder for its command buffer each frame; the forwarding stub answered nil and messages to the
-// nil command buffer did nothing. The encoder keeps _cb after endEncoding, so it answers then too, as Apple's does.
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }
+// nil command buffer did nothing. After -endEncoding it answers nil, as Apple's does: -[_MTLCommandEncoder endEncoding]
+// clears _commandBuffer, and Metal's API validation layer reads a non-nil answer as "encoding in progress" and aborts the
+// next commit. The encoder still keeps _cb itself (its teardown uses it); only the SPI answer changes.
+- (id<MTLCommandBuffer>)commandBuffer { return _encEnded ? nil : (id<MTLCommandBuffer>)_cb; }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
     BOOL resolve = a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve;
     BOOL planned = i < NVMTL_NCOL && _pass.res[i] != NULL;
@@ -7155,11 +7179,12 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     // Espresso had recycled the objects they named and .cxx_destruct released freed memory (mediaanalysisd, issue #107).
     for (unsigned k = 0; k < NVMTL_NBUFAT; k++) { _baObj[k] = nil; _baN[k] = 0; }
     _samplers = nil; _tgLen = nil; _e78Key = nil;
+    _encEnded = YES;
 }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }   // SPI, see the render encoder
+- (id<MTLCommandBuffer>)commandBuffer { return _encEnded ? nil : (id<MTLCommandBuffer>)_cb; }   // SPI, see the render encoder
 // intersection function tables (formerly the RT3IntersectionTables category in NVMTLLibraryLoad.m)
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)t atBufferIndex:(NSUInteger)i {
     if (t && ![(id)t isKindOfClass:[NVMTLIntersectionFunctionTable class]]) { nvlog("setIntersectionFunctionTable: foreign %s - REFUSED", NSStringFromClass([(id)t class]).UTF8String); return; }
@@ -7502,7 +7527,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)(_cb ? _cb : _owner); }   // SPI, see the render encoder; _cb is gone after endEncoding
+- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }   // SPI, see the render encoder; nil after endEncoding, as Apple's
 @end
 
 #pragma mark - command buffer / queue
@@ -7841,6 +7866,9 @@ static void nvmtl_late_present(void) {
     dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
 }
 - (MTLCommandBufferStatus)status { [_completionCondition lock]; MTLCommandBufferStatus s = _cbstatus; [_completionCondition unlock]; return s; }
+// SPI on _MTLCommandBuffer (status >= Committed). Metal's API validation asks it before -waitUntilCompleted; the forwarding
+// stub answered NO, so every wait aborted with "waitUntilCompleted on uncommitted command buffer".
+- (BOOL)isCommitted { return [self status] >= MTLCommandBufferStatusCommitted; }
 - (NSError *)error { return _cbError; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
 - (id<MTLDevice>)device { return _queue ? [_queue device] : nil; }
@@ -8212,7 +8240,7 @@ static int nvp_fast_off(void) {
 - (BOOL)conformsToProtocol:(Protocol *)p { return [NVMTLRenderCommandEncoder conformsToProtocol:p]; }
 - (id<MTLDevice>)device { return gNVMTLMainDevice; }
 - (NSString *)label { return _label; }
-- (id<MTLCommandBuffer>)commandBuffer { NVMTLParallelRenderCommandEncoder *p = _owner; return p ? (id<MTLCommandBuffer>)p->_cb : nil; }   // SPI; answered here, not recorded for replay
+- (id<MTLCommandBuffer>)commandBuffer { NVMTLParallelRenderCommandEncoder *p = _owner; return (p && !_ended) ? (id<MTLCommandBuffer>)p->_cb : nil; }   // SPI; answered here, not recorded for replay; nil once ended
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [(id)self setVertexBuffer:b[k] offset:o ? o[k] : 0 atIndex:r.location + k]; }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [(id)self setVertexBuffer:b[k] offset:o ? o[k] : 0 attributeStride:s ? s[k] : MTLAttributeStrideStatic atIndex:r.location + k]; }
@@ -8334,7 +8362,7 @@ static int nvp_fast_off(void) {
 }
 - (id<MTLDevice>)device { return gNVMTLMainDevice; }
 - (NSString *)label { return _label; }
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }   // SPI, see the render encoder
+- (id<MTLCommandBuffer>)commandBuffer { return _ended ? nil : (id<MTLCommandBuffer>)_cb; }   // SPI, see the render encoder
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { _desc.colorAttachments[i].storeAction = a; }
 - (void)setDepthStoreAction:(MTLStoreAction)a { _desc.depthAttachment.storeAction = a; }
@@ -8512,7 +8540,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 
 @implementation NVMTLAccelerationStructureCommandEncoder
 - (id<MTLDevice>)device { return _cb->_queue->_dev; }
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)(_cb ? _cb : _owner); }   // SPI, see the render encoder
+- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }   // SPI, see the render encoder; nil after endEncoding
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (void)endEncoding { if (_cb) { _cb->_nEnd++; _cb = nil; } }   // lets go of the command buffer, as the blit encoder does
@@ -8911,4 +8939,18 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     const uint64_t t0 = nvmtl_perf_now();
     memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
+}
+
+// Metal's API validation checks a render pass attachment with -conformsToProtocol:@protocol(MTLTextureImplementation) (a
+// private protocol every Apple texture class adopts) and aborts with "texture is not a MTLTextureImplementation". Adopt it
+// only in a process that runs one of Metal's debug layers, so nothing changes for anything else. Xcode's scheme options set
+// METAL_DEVICE_WRAPPER_TYPE (validation) and METAL_LOAD_INTERPOSER (frame capture); the MTL_* names are the documented ones.
+static int nvmtl_env_on(const char *k) { const char *v = getenv(k); return v && *v && strcmp(v, "0") != 0; }
+__attribute__((constructor)) static void nvmtl_adopt_debug_layer_protocols(void) {
+    const char *ins = getenv("DYLD_INSERT_LIBRARIES");
+    if (!(nvmtl_env_on("MTL_DEBUG_LAYER") || nvmtl_env_on("METAL_DEVICE_WRAPPER_TYPE") || nvmtl_env_on("MTL_SHADER_VALIDATION") ||
+          nvmtl_env_on("MTL_CAPTURE_ENABLED") || nvmtl_env_on("METAL_CAPTURE_ENABLED") || nvmtl_env_on("METAL_LOAD_INTERPOSER") || (ins && (strstr(ins, "MTLCapture") || strstr(ins, "GPUTools")))))
+        return;
+    Protocol *p = objc_getProtocol("MTLTextureImplementation");
+    if (p && class_addProtocol([NVMTLTexture class], p)) nvlog("debug layer: NVMTLTexture adopts MTLTextureImplementation");
 }
