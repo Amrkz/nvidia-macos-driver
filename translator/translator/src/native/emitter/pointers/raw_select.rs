@@ -681,6 +681,41 @@ impl Emitter {
             ));
         }
         let result_type = self.type_id(&result_ty)?;
+        // Read only the chosen arm. Apple's code may compute an arm that is valid only when chosen: the iOS Simulator's
+        // ASTC decoder builds its partition-table pointer 16 KB before the table (a negative 32-bit offset that becomes
+        // +4 GB) and selects the zero table instead for one-partition blocks. Reading both arms and selecting the value
+        // read that pointer too, and compute pipelines have no bounds checks, so the GPU faulted.
+        let branch = std::env::var_os("NVMTL_SPECULATIVE_SELECT_LOAD").is_none();
+        let (true_label, false_label, merge_label) = (self.fresh(), self.fresh(), self.fresh());
+        let current_label = |instructions: &Vec<Instruction>| {
+            instructions
+                .iter()
+                .rev()
+                .find(|i| i.class.opcode == Op::Label)
+                .and_then(|i| i.result_id)
+        };
+        if branch {
+            instructions.push(Self::inst(
+                Op::SelectionMerge,
+                None,
+                None,
+                vec![
+                    Operand::IdRef(merge_label),
+                    Operand::SelectionControl(SelectionControl::NONE),
+                ],
+            ));
+            instructions.push(Self::inst(
+                Op::BranchConditional,
+                None,
+                None,
+                vec![
+                    Operand::IdRef(selected.cond),
+                    Operand::IdRef(true_label),
+                    Operand::IdRef(false_label),
+                ],
+            ));
+            instructions.push(Self::inst(Op::Label, None, Some(true_label), vec![]));
+        }
         let true_value = self.fresh();
         let false_value = self.fresh();
         if let Some(true_ptr) = selected.true_ptr {
@@ -694,6 +729,12 @@ impl Emitter {
             self.emit_raw_load(true_value, &result_ty, true_raw, access_align, instructions)?;
         } else {
             return Err("native emitter: selected pointer load missing true arm".to_string());
+        }
+        let mut true_end = None;
+        if branch {
+            true_end = current_label(instructions);
+            instructions.push(Self::inst(Op::Branch, None, None, vec![Operand::IdRef(merge_label)]));
+            instructions.push(Self::inst(Op::Label, None, Some(false_label), vec![]));
         }
         if let Some(false_ptr) = selected.false_ptr {
             instructions.push(Self::inst(
@@ -712,6 +753,26 @@ impl Emitter {
             )?;
         } else {
             return Err("native emitter: selected pointer load missing false arm".to_string());
+        }
+        if branch {
+            let false_end = current_label(instructions);
+            let (Some(true_end), Some(false_end)) = (true_end, false_end) else {
+                return Err("native emitter: selected pointer load lost its arm labels".to_string());
+            };
+            instructions.push(Self::inst(Op::Branch, None, None, vec![Operand::IdRef(merge_label)]));
+            instructions.push(Self::inst(Op::Label, None, Some(merge_label), vec![]));
+            instructions.push(Self::inst(
+                Op::Phi,
+                Some(result_type),
+                Some(result),
+                vec![
+                    Operand::IdRef(true_value),
+                    Operand::IdRef(true_end),
+                    Operand::IdRef(false_value),
+                    Operand::IdRef(false_end),
+                ],
+            ));
+            return Ok(());
         }
         instructions.push(Self::inst(
             Op::Select,
