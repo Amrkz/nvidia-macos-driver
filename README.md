@@ -1,14 +1,37 @@
-> **About this fork (Amrkz/nvidia-macos-driver).** This is a personal, noncommercial fork of
-> [NullMoth](https://github.com/nullmoth/nvidia-macos-driver). It is not affiliated with or endorsed by NullMoth.
->
-> **Why it exists:** the fixes here were written with AI assistance. NullMoth's [contribution rules](CONTRIBUTING.md)
-> close AI-written pull requests and issues, so these fixes can't go upstream. This fork keeps them public under the
-> same [license](LICENSE) for anyone running the driver, especially on an RTX 5060 with an MSI B365M board.
->
-> - Default branch `amr/stable` = NullMoth 3.2 + the WebGL/ANGLE translator fix (tested). Other fixes sit on their own
->   branches, marked untested.
-> - Details, branch status and install notes: [FORK.md](FORK.md). Board guide: [docs/MSI-B365M-PRO-VDH.md](docs/MSI-B365M-PRO-VDH.md).
-> - Please report problems with these changes here, not to NullMoth.
+# Amrkz fork of the NullMoth NVIDIA driver
+
+**What this is:** NullMoth's NVIDIA Metal driver for macOS (3.2), plus fixes for problems found while running it daily
+on an RTX 5060 Hackintosh (MSI B365M PRO-VDH, i7-9700K, macOS 15.8.3).
+
+**Why a fork:** these fixes were written with AI help. NullMoth's [contribution rules](CONTRIBUTING.md) close
+AI-written pull requests and issues, so they can't be sent upstream. They're kept here, public, under the same
+noncommercial [license](LICENSE). This fork is **not affiliated with or endorsed by NullMoth**.
+
+## What it fixes
+
+**Installed and tested (on the default branch `amr/stable`):**
+
+| Problem on stock 3.2 | Fix |
+|---|---|
+| WebGL pages in Chrome (anything drawn through ANGLE, e.g. three.js scenes) don't render on the GPU, so Chrome falls back to software graphics. A test 3D scene ran at about **1 fps**. | The shader translator now handles two shader patterns ANGLE produces: textures stored inside a struct, and one-element sampler arrays. With the fix, the same scene runs at about **96 to 124 fps** on the RTX. |
+
+**Experimental, on their own branches (built, not yet tested on hardware):**
+
+| Branch | Problem it targets |
+|---|---|
+| [`improve/hang-recovery`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/hang-recovery) | A GPU hang freezes the whole Mac. This tries to recover the GPU instead. |
+| [`improve/gen3-hang`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/gen3-hang) | On PCIe Gen 3 the card can drop off the bus (`Xid 79`) and the Mac freezes. This watches the link and logs the cause. |
+| [`improve/igpu-proxy-auto`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/igpu-proxy-auto) | Switches display handling automatically when the Intel iGPU is present. |
+| [`improve/native-hz-boot`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/native-hz-boot) | The display starts at the wrong refresh rate. This starts it at the monitor's native rate. |
+| [`improve/catalyst-families`](https://github.com/Amrkz/nvidia-macos-driver/tree/improve/catalyst-families) | The GPU doesn't report the Mac Catalyst GPU families or a product name, which some apps and Xcode tools check. |
+| [`fix/boot-recovery-lastgood`](https://github.com/Amrkz/nvidia-macos-driver/tree/fix/boot-recovery-lastgood) | Last-good and rollback in `install.sh` can run before the kernel's safety check answers. |
+
+**Board guide:** [docs/MSI-B365M-PRO-VDH.md](docs/MSI-B365M-PRO-VDH.md) has the BIOS and OpenCore settings that
+made this card stable. The key one is forcing PCIe **Gen 2**: on Gen 3 the card fell off the bus within minutes.
+
+Branch status and install notes are in [FORK.md](FORK.md). Report problems with these changes here, not to NullMoth.
+
+---
 
 # NullMoth NVIDIA Driver for macOS
 
