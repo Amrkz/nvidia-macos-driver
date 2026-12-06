@@ -34,4 +34,23 @@ These change the shader translator (`libnvmtl_translate.dylib`) and the Metal pl
 
 Undo: put the backed-up bundle back the same way.
 
+## Start-up cost of the NVK library (upstream issue #682)
+
+`libvulkan_nouveau.dylib` in Driver 3.2 carries 2,964 weak imports (`nvk_*`, `vk_common_*`, `wsi_*` entry points the
+build does not define) that are bound by flat-namespace lookup. At every `dlopen`, dyld searches every loaded image for
+each name and finds nothing. Measured on an RTX 5060 / i7-9700K, macOS 15.8.3: the `dlopen` takes about 215 ms in an
+app-shaped process, in every process that creates a Metal device.
+
+[`tools/flat_weak_to_self.py`](tools/flat_weak_to_self.py) rewrites those binds to look only in the library itself
+(one bind opcode; the lookup result is the same null). `dlopen` drops to about 5 ms and `MTLCreateSystemDefaultDevice`
+from about 285 ms to about 95 ms.
+
+1. `tools/flat_weak_to_self.py check /Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib <the other driver libraries>`
+   must report that no image defines any of the names.
+2. `tools/flat_weak_to_self.py patch <installed.dylib> <new.dylib>`, then `codesign -f -s - -i <the old identifier> <new.dylib>`.
+3. Test before installing: `DYLD_LIBRARY_PATH=<folder holding new.dylib> <your Metal test>` loads the new file in that one process.
+4. Back up the installed file, then replace it with one `mv` (root-owned, `root:wheel`, mode 755). No reboot.
+
+This belongs in the NVK link step; the tool is the fix for a library that is already built.
+
 **Use at your own risk.** After a NullMoth update, check whether this fix still applies, or whether upstream already shipped an equivalent change.
