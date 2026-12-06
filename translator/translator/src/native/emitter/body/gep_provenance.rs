@@ -1500,20 +1500,21 @@ impl Emitter {
             }
             _ => return None,
         };
-        if base_pointee.is_some_and(is_i8_array_type) {
-            return Some(name.clone());
-        }
-        let (id, _) = self.values.get(name)?;
-        self.values
-            .iter()
-            .find_map(|(candidate, (candidate_id, _))| {
-                (candidate_id == id
+        let own = base_pointee.is_some_and(is_i8_array_type).then_some(name);
+        let aliases = self.values.get(name).map(|(id, _)| *id).into_iter().flat_map(|id| {
+            self.values.iter().filter_map(move |(candidate, (candidate_id, _))| {
+                (*candidate_id == id
                     && self
                         .pointer_pointees
                         .get(candidate)
                         .is_some_and(is_i8_array_type))
-                .then(|| candidate.clone())
+                .then_some(candidate)
             })
+        });
+        // One object can have several names (`%0 = bitcast ptr %in to ptr`, which clang emits for the lifetime
+        // markers). Every pointer into it must name the same root, or two cursors over one local struct compare as
+        // pointers into different objects (#694): the first name in order, not the first the map happens to yield.
+        own.into_iter().chain(aliases).min().cloned()
     }
 
     pub(in crate::native::emitter) fn byte_array_reinterpret_root_for_id(
@@ -1523,14 +1524,16 @@ impl Emitter {
         self.values
             .iter()
             .chain(self.global_values.iter())
-            .find_map(|(candidate, (candidate_id, _))| {
+            .filter_map(|(candidate, (candidate_id, _))| {
                 (candidate_id == &id
                     && self
                         .pointer_pointees
                         .get(candidate)
                         .is_some_and(is_i8_array_type))
-                .then(|| candidate.clone())
+                .then_some(candidate)
             })
+            .min()
+            .cloned()
     }
 
     pub(in crate::native::emitter) fn byte_array_reinterpret_raw_pointer(
