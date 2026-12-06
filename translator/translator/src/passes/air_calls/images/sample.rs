@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::reflect::{SamplerAddressMode, SamplerCoordinates, SamplerMipFilter};
+use crate::reflect::{SamplerAddressMode, SamplerCoordinates, SamplerFilter, SamplerMipFilter, StaticSamplerState};
 
 fn is_gradient_family(name: &str) -> bool {
     name.split('.').any(|token| token.ends_with("_grad"))
@@ -332,8 +332,20 @@ pub(in crate::passes) fn lower_sample(
              the gradient the call carries"
         ));
     }
+    // An integer texture is read by texel, which has no meaning for a cube map: its coordinate is a direction. A
+    // sampler that is nearest in every filter picks one texel of one level, so the hardware sample below returns the
+    // same value the texel read would (ANGLE's stencil blit shaders sample a stencil cube face this way, and were
+    // refused whole, although only one branch of them is the cube's).
+    let cube_by_hardware = |state: StaticSamplerState| {
+        dim == Dim::DimCube
+            && state.min_filter == SamplerFilter::Nearest
+            && state.mag_filter == SamplerFilter::Nearest
+            && state.mip_filter != SamplerMipFilter::Linear
+    };
     if is_int_tex {
-        if let Some(sampler_state) = ctx.sampler_states.get(&samp).copied() {
+        if let Some(sampler_state) =
+            ctx.sampler_states.get(&samp).copied().filter(|state| !cube_by_hardware(*state))
+        {
             let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
                 Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
                 None => ctx.const_uint(0),

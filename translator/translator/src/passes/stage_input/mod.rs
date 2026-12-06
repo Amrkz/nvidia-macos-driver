@@ -72,6 +72,24 @@ fn workgroup_array_elements(
     Ok(elements)
 }
 
+/// A structure whose members are all 32-bit integers: the one layout in which every word of the memory is a member.
+fn is_flat_record_of_words(ctx: &Ctx, defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
+    let definition = |id: Word| {
+        defs.get(&id)
+            .or_else(|| ctx.new_globals.iter().find(|instruction| instruction.result_id == Some(id)))
+    };
+    let Some(record) = definition(ty).filter(|record| record.class.opcode == Op::TypeStruct) else {
+        return false;
+    };
+    !record.operands.is_empty()
+        && record.operands.iter().all(|operand| {
+            matches!(operand, Operand::IdRef(member) if definition(*member).is_some_and(|member| {
+                member.class.opcode == Op::TypeInt
+                    && member.operands.first() == Some(&Operand::LiteralBit32(32))
+            }))
+        })
+}
+
 pub(in crate::passes) fn fragment_imageblock_projection_type_matches(
     defs: &HashMap<Word, Instruction>,
     ty: Word,
@@ -1031,6 +1049,39 @@ pub(super) fn build_stage_input(
                 Some(KernRole::Buffer(index)) => Some(*index),
                 _ => None,
             });
+            // The emitter gives a threadgroup buffer the untyped word array when its pointer goes where a typed one
+            // cannot (a helper's parameter), and every access is then a word of that array. The declared layout can
+            // stand in for the array only where a word is one of its members: a flat record of 32-bit integers,
+            // which the leaf rewrite indexes by record and member. Any other layout (a nested structure, an array,
+            // vectors, 16-bit elements) left the word accesses pointing at whole structures: "owned Load violates
+            // its pointer-pointee and value-type contract" (Chrome's WebGPU blur passes an `array<vec4<f16>, 32>`
+            // to a helper this way). Such a buffer stays the word array it was emitted as, as long as the
+            // array of records would have been.
+            let declared_words = layout_ty
+                .filter(|layout| {
+                    is_raw_workgroup_array(&defs, pointee) && !is_flat_record_of_words(ctx, &defs, *layout)
+                })
+                .map(|layout| -> Result<u32, String> {
+                    // as many bytes as the array of records would have been given
+                    let records = workgroup_array_elements(
+                        ctx,
+                        &defs,
+                        layout,
+                        metal_index,
+                        *pid,
+                        DEFAULT_WORKGROUP_MEMORY_ELEMENTS,
+                    )?;
+                    let mut defs = defs.clone();
+                    for instruction in &ctx.new_globals {
+                        if let Some(id) = instruction.result_id {
+                            defs.entry(id).or_insert_with(|| instruction.clone());
+                        }
+                    }
+                    let record_bytes = layout_ty_size_align(ctx, layout, &defs).0;
+                    Ok(records.saturating_mul(record_bytes).div_ceil(4))
+                })
+                .transpose()?;
+            let layout_ty = layout_ty.filter(|_| declared_words.is_none());
             let raw = (layout_ty.is_none() && is_raw_workgroup_array(&defs, pointee))
                 .then(|| array_type(&defs, pointee))
                 .flatten();
@@ -1048,7 +1099,8 @@ pub(super) fn build_stage_input(
                 metal_index,
                 *pid,
                 default_elements,
-            )?;
+            )?
+            .max(declared_words.unwrap_or(0));
             let array_ty = if elements == default_elements && raw.is_some() {
                 pointee
             } else {
