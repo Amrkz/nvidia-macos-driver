@@ -476,16 +476,30 @@ static PFN_vkGetInstanceProcAddr pvkGetInstanceProcAddr; static PFN_vkCreateInst
 // up and the app has no Metal device (observed with Chrome on an RTX 5060, which had no WebGL with its GPU sandbox on, and
 // WebGL on the GPU with it off). The kernel's host_info answers the same number through a Mach call sandboxes allow.
 #include "nvmtl_fd_token.h"
+#include <sys/sysctl.h>
 static long nvmtl_sysconf(int name)
 {
+    const int saved = errno;
     long v = sysconf(name);
-    if (v > 0 || name != _SC_PHYS_PAGES) return v;
-    static mach_port_t host;
-    if (!host) host = mach_host_self();
-    host_basic_info_data_t hi; mach_msg_type_number_t n = HOST_BASIC_INFO_COUNT;
-    if (host_info(host, HOST_BASIC_INFO, (host_info_t)&hi, &n) != KERN_SUCCESS || !hi.max_mem) return v;
-    long page = getpagesize();
-    return page > 0 ? (long)(hi.max_mem / (uint64_t)page) : v;
+    if (v != -1 || (name != _SC_PAGESIZE && name != _SC_PHYS_PAGES)) return v;
+    const int failure = errno;
+    // WebKit denies hw.pagesize_compat. The VM page size is already supplied
+    // by Mach at process startup; querying libc's getpagesize() would fail too.
+    if (!vm_page_size) { errno = failure; return v; }
+    if (name == _SC_PAGESIZE) { errno = saved; return (long)vm_page_size; }
+    uint64_t bytes = 0; size_t length = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &length, NULL, 0) || length != sizeof(bytes) || !bytes) {
+        host_basic_info_data_t hi = {0}; mach_msg_type_number_t n = HOST_BASIC_INFO_COUNT;
+        mach_port_t host = mach_host_self();
+        kern_return_t result = host_info(host, HOST_BASIC_INFO, (host_info_t)&hi, &n);
+        mach_port_deallocate(mach_task_self(), host);
+        if (result != KERN_SUCCESS || !hi.max_mem) { errno = failure; return v; }
+        bytes = hi.max_mem;
+    }
+    uint64_t pages = bytes / vm_page_size;
+    if (!pages || pages > (uint64_t)LONG_MAX) { errno = failure; return v; }
+    errno = saved;
+    return (long)pages;
 }
 // Point one imported symbol of the image that holds `inside` at `repl` (its lazy and non-lazy pointers). Returns how
 // many pointers were changed. The driver's own dylib only: nothing else in the process is touched.
