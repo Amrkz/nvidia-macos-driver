@@ -478,14 +478,21 @@ static PFN_vkGetInstanceProcAddr pvkGetInstanceProcAddr; static PFN_vkCreateInst
 #include "nvmtl_fd_token.h"
 static long nvmtl_sysconf(int name)
 {
+    const int saved = errno;
     long v = sysconf(name);
-    if (v > 0 || name != _SC_PHYS_PAGES) return v;
+    if (v > 0 || (name != _SC_PAGESIZE && name != _SC_PHYS_PAGES)) return v;
+    // Safari's GPU process (com.apple.WebKit.GPU) also denies sysctl hw.pagesize/hw.pagesize_compat, so libc's
+    // sysconf(_SC_PAGESIZE) and getpagesize() return -1 there: NVK then sized its heaps from 0 pages and the device was
+    // dropped (Safari WebGL: "zero physical devices through this ICD"). Mach hands every process vm_page_size at start.
+    if (!vm_page_size) return v;
+    if (name == _SC_PAGESIZE) { errno = saved; return (long)vm_page_size; }
     static mach_port_t host;
     if (!host) host = mach_host_self();
     host_basic_info_data_t hi; mach_msg_type_number_t n = HOST_BASIC_INFO_COUNT;
     if (host_info(host, HOST_BASIC_INFO, (host_info_t)&hi, &n) != KERN_SUCCESS || !hi.max_mem) return v;
-    long page = getpagesize();
-    return page > 0 ? (long)(hi.max_mem / (uint64_t)page) : v;
+    uint64_t pages = hi.max_mem / (uint64_t)vm_page_size;
+    if (!pages || pages > (uint64_t)LONG_MAX) return v;
+    errno = saved; return (long)pages;
 }
 // Point one imported symbol of the image that holds `inside` at `repl` (its lazy and non-lazy pointers). Returns how
 // many pointers were changed. The driver's own dylib only: nothing else in the process is touched.
@@ -531,11 +538,16 @@ static int nvmtl_rebind_import(const void *inside, const char *symbol, void *rep
                 if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL || (si & INDIRECT_SYMBOL_ABS) || si >= st->nsyms) continue;
                 if (syms[si].n_un.n_strx >= st->strsize) continue;
                 if (strcmp(strs + syms[si].n_un.n_strx, symbol)) continue;
-                vm_address_t page = (vm_address_t)&slots[e] & ~(vm_address_t)(getpagesize() - 1);
-                // __DATA_CONST is read-only after binding: open the one page, write, close it again
-                if (vm_protect(mach_task_self(), page, getpagesize(), 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
+                // __DATA (lazy pointers) is already writable: write it directly. getpagesize() and vm_protect with
+                // VM_PROT_COPY both fail inside Safari's GPU sandbox, which left every pointer unchanged there.
+                // __DATA_CONST is read-only after binding: open the one page, write, close it again.
+                const int readonly = !strcmp(sg->segname, "__DATA_CONST") || !(sg->initprot & VM_PROT_WRITE);
+                const vm_size_t psz = vm_page_size ? vm_page_size : 4096;
+                vm_address_t page = (vm_address_t)&slots[e] & ~(vm_address_t)(psz - 1);
+                if (readonly && vm_protect(mach_task_self(), page, psz, 0, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS &&
+                    vm_protect(mach_task_self(), page, psz, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
                 slots[e] = repl;
-                if (!strcmp(sg->segname, "__DATA_CONST")) vm_protect(mach_task_self(), page, getpagesize(), 0, VM_PROT_READ);
+                if (readonly) vm_protect(mach_task_self(), page, psz, 0, VM_PROT_READ);
                 changed++;
             }
         }
