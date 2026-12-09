@@ -7866,7 +7866,31 @@ static void nvmtl_late_present(void) {
     dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
     if (cbt0) nvmtl_cbt_line("W %llu %llu %llu\n", (unsigned long long)_cbtSeq, (unsigned long long)cbt0, (unsigned long long)nvmtl_cbt_now());
 }
+// Apple's contract: once a command buffer is scheduled, a CPU IOSurfaceLock of a surface it writes waits in the kernel for
+// that write. NVAccel holds such locks only for WindowServer's surfaces (nvmtl_ws_mark_pending); elsewhere the surface's
+// VRAM is marked newest when the GPU has finished, and a lock that came first read the system copy: zeros, or half a
+// drawing. Core Graphics' accelerated IOSurface contexts (CGContextFlush = commit + waitUntilScheduled, then a lock: an
+// HTML canvas's getImageData, a canvas drawn into a WebGL texture, Safari's canvases) rely on exactly that. Their command
+// buffers carry Core Animation's label, so for those the wait runs to completion. NVMTL_SCHEDULED_SURFACE_WAIT=0 turns
+// this off, =2 applies it to every command buffer that writes an IOSurface.
+static int nvmtl_sched_surface_wait_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("NVMTL_SCHEDULED_SURFACE_WAIT"), *me = getprogname();
+        mode = (me && !strcmp(me, "WindowServer")) ? 0 : (e && (e[0] == '0' || e[0] == '2')) ? e[0] - '0' : 1;
+    }
+    return mode;
+}
+static BOOL nvmtl_sched_waits_completion(NVMTLCommandBuffer *cb, NSString *label) {
+    if (!cb->_writesSurface) return NO;
+    const int mode = nvmtl_sched_surface_wait_mode();
+    return mode == 2 || (mode == 1 && [label isEqualToString:@"com.apple.coreanimation.command-buffer"]);
+}
 - (void)waitUntilScheduled {
+    if (nvmtl_sched_waits_completion(self, _label)) {
+        [_completionCondition lock]; const BOOL committed = _cbstatus >= MTLCommandBufferStatusCommitted; [_completionCondition unlock];
+        if (committed) { [self waitUntilCompleted]; return; }
+    }
     _nWait++; [_completionCondition lock];
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
     [_completionCondition unlock];

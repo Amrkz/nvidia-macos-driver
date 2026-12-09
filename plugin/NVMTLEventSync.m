@@ -831,6 +831,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         _commitMarking = NO;
         nvmtl_surface_register_writes(self);
         nvmtl_busy_mark_commit(self);
+        for (NVMTLSubmissionPart *part in _parts) if ([part isKindOfClass:[NVMTLSubmissionPart class]] && part->surfaces.count) { _writesSurface = YES; break; }
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
         nvmtl_pump_buffers();
