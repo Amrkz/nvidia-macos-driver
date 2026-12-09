@@ -73,8 +73,20 @@ static inline uint8_t *nvmtl_cf_read(const char *path, size_t *payload_len, nvmt
     return buf;
 }
 
+/* Flushes fd. With allow_denied_sync, a sandbox that refuses both sync calls (Safari's GPU process: EPERM) counts as
+   success: the entry is rebuildable and the footer check discards an incomplete one after a crash. */
+static inline int nvmtl_cf_sync(int fd, int allow_denied_sync)
+{
+#ifdef F_FULLFSYNC
+    if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+    allow_denied_sync = allow_denied_sync && (errno == EPERM || errno == EACCES);
+#endif
+    if (fsync(fd) == 0) return 0;
+    const int error = errno;
+    return allow_denied_sync && (error == EPERM || error == EACCES) ? 0 : error;
+}
 /* Writes payload+footer to a temporary file beside `path`, flushes it, renames it into place. Returns 0, or an errno. */
-static inline int nvmtl_cf_write(const char *path, const void *payload, size_t n)
+static inline int nvmtl_cf_write_ex(const char *path, const void *payload, size_t n, int allow_denied_sync)
 {
     if (n > 0xffffffffu) return EFBIG;
     char tmp[1100];
@@ -92,14 +104,14 @@ static inline int nvmtl_cf_write(const char *path, const void *payload, size_t n
             ssize_t w = write(fd, parts[p] + off, sizes[p] - off);
             if (w > 0) off += (size_t)w; else if (w < 0 && errno == EINTR) continue; else { err = errno ? errno : EIO; break; }
         }
-#ifdef F_FULLFSYNC
-    if (!err && fcntl(fd, F_FULLFSYNC) != 0 && fsync(fd) != 0) err = errno;
-#else
-    if (!err && fsync(fd) != 0) err = errno;
-#endif
+    if (!err) err = nvmtl_cf_sync(fd, allow_denied_sync);
     if (close(fd) != 0 && !err) err = errno;
     if (!err && rename(tmp, path) != 0) err = errno;
     if (err) unlink(tmp);
     return err;
+}
+static inline int nvmtl_cf_write(const char *path, const void *payload, size_t n)
+{
+    return nvmtl_cf_write_ex(path, payload, n, 0);
 }
 #endif
