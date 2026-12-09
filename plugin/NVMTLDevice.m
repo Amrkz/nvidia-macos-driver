@@ -716,14 +716,18 @@ __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
     const char *opt = getenv("NVMTL_ANGLE_METAL");
     if (opt && !strcmp(opt, "0")) return;
     const char *me = getprogname();
-    if (!(opt && !strcmp(opt, "1")) && !nvmtl_angle_chrome_family()) return;
+    // Safari and every WKWebView app (Tauri, Mail, ...) run WebGL in com.apple.WebKit.GPU with the system's ANGLE, which
+    // has the same rule: without this its Metal display refuses the RTX ("ANGLE Display::initialize error 0: Not
+    // initialized") and WebGL contexts are lost at creation. Its GPU process loads the plugin before ANGLE reads the rule.
+    const bool webkit = me && !strcmp(me, "com.apple.WebKit.GPU");
+    if (!(opt && !strcmp(opt, "1")) && !webkit && !nvmtl_angle_chrome_family()) return;
     const char *key = "ANGLE_FEATURE_OVERRIDES_DISABLED", *rule = "disableMetalOnNvidia";
     const char *cur = getenv(key);
     if (cur && strstr(cur, rule)) return;
     // One line per process, outside nvlog's release failure filter: a field report must show whether the rule was
     // active in this process.
     syslog(LOG_NOTICE, "NullMoth: angle: Metal allowed in %s (%s; NVMTL_ANGLE_METAL=0 disables)", me ? me : "?",
-           (opt && !strcmp(opt, "1")) ? "NVMTL_ANGLE_METAL=1" : "Chrome family");
+           (opt && !strcmp(opt, "1")) ? "NVMTL_ANGLE_METAL=1" : webkit ? "WebKit GPU process" : "Chrome family");
     char v[1024];
     if (cur && *cur) snprintf(v, sizeof v, "%s:%s", cur, rule); else snprintf(v, sizeof v, "%s", rule);
     setenv(key, v, 1);
