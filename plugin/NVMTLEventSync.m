@@ -384,7 +384,8 @@ static int nvmtl_skip_empty_on(void) {
     // race: frames out of order. Such a command buffer reports "scheduled" once its writes are published.
     // Chromium, Chrome and Edge hand their layers to another process from the scheduled callback, and shared family VRAM gives
     // that process no queue dependency on ours: reporting scheduled before the write is published flickered whole pages
-    // there. Those processes default to 1; all others to 3.
+    // there. WebKit's GPU process hands a WebGL canvas's surface over the same way (half-drawn frames in Safari). Those
+    // processes default to 1; all others to 3.
     // NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=3 does it only for two-plane surfaces written through private images (the
     // NV12 surfaces WindowServer draws captured frames into, so it costs nothing without capture), =2 for every private one,
     // =1 for every surface write, =0 for none.

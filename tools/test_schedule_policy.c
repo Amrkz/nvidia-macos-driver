@@ -11,6 +11,8 @@ int main(void)
     ARM("Chrome, its helpers, Chromium and Edge publish every surface write first",
         nvmtl_schedule_after_mode(NULL, "Google Chrome") == 1 && nvmtl_schedule_after_mode(NULL, "Google Chrome Helper (GPU)") == 1 &&
         nvmtl_schedule_after_mode(NULL, "Chromium Helper (Renderer)") == 1 && nvmtl_schedule_after_mode(NULL, "Microsoft Edge Helper (GPU)") == 1);
+    ARM("WebKit's GPU and web content processes publish every surface write first",
+        nvmtl_schedule_after_mode(NULL, "com.apple.WebKit.GPU") == 1 && nvmtl_schedule_after_mode(NULL, "com.apple.WebKit.WebContent") == 1);
     ARM("WindowServer, Safari, Electron apps and unnamed processes keep mode 3",
         nvmtl_schedule_after_mode(NULL, "WindowServer") == 3 && nvmtl_schedule_after_mode(NULL, "Safari") == 3 &&
         nvmtl_schedule_after_mode(NULL, "Electron") == 3 && nvmtl_schedule_after_mode(NULL, NULL) == 3 && nvmtl_schedule_after_mode("", "") == 3);

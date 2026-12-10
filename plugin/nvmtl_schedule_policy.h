@@ -14,9 +14,17 @@ static inline int nvmtl_schedule_is_chromium_family(const char *process)
 }
 /* `setting` is NVMTL_SCHEDULE_AFTER_SURFACE_WRITES (may be NULL). Only a single digit 0..3 is an override; anything else
    is ignored rather than turned into a mode number that no code path knows. */
+/* WebKit's GPU process (com.apple.WebKit.GPU; Safari and every WKWebView app) draws a WebGL frame into an IOSurface, waits
+   until the work is scheduled, and hands the surface to the compositor: the same hand-off with no queue dependency. With
+   shared family VRAM WindowServer then sampled a frame the GPU was still drawing (a band of the page background across
+   the canvas on frames that took longer than the reader's 10 ms busy wait). */
+static inline int nvmtl_schedule_is_webkit(const char *process)
+{
+    return process && strstr(process, "com.apple.WebKit") != NULL;
+}
 static inline int nvmtl_schedule_after_mode(const char *setting, const char *process)
 {
     if (setting && setting[0] >= '0' && setting[0] <= '3' && !setting[1]) return setting[0] - '0';
-    return nvmtl_schedule_is_chromium_family(process) ? 1 : 3;
+    return nvmtl_schedule_is_chromium_family(process) || nvmtl_schedule_is_webkit(process) ? 1 : 3;
 }
 #endif
