@@ -964,39 +964,68 @@ static NSString *nvmtl_air_to_text(NSData *air) {
     return nvmtl_air_text_made(ll);
 }
 
+// The entry point of one AIR module: the function its !air.<stage> named metadata points at. Searched in the UTF-8 bytes
+// with memmem: -rangeOfString: on a module's text costs about ten times as much, and a big library pays it per blob - the
+// MPSNDArray library (4,470 blobs, 4,414 of them visible functions with no stage entry, so all five searches fail) spent
+// about 20 s here the first time a process used MPS after each translator change (upstream #699 is that library too).
 static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+    const char *u = ll.UTF8String;
+    if (!u) return NO;
+    const size_t len = strlen(u);
+    const char *const end = u + len;
     for (NSString *s in @[ @"vertex", @"fragment", @"kernel", @"mesh", @"object" ]) {
-        NSString *key = [NSString stringWithFormat:@"!air.%@ = !{!", s];
-        NSRange k = [ll rangeOfString:key];
-        if (k.location == NSNotFound) continue;
-        NSRange rest = NSMakeRange(NSMaxRange(k), ll.length - NSMaxRange(k));
-        NSRange end = [ll rangeOfString:@"}" options:0 range:rest];
-        if (end.location == NSNotFound) continue;
-        NSString *node = [ll substringWithRange:NSMakeRange(rest.location, end.location - rest.location)];
-        NSRange nc = [node rangeOfString:@","];
-        if (nc.location != NSNotFound) node = [node substringToIndex:nc.location];
-        NSString *decl = [NSString stringWithFormat:@"\n!%@ = !{", node];
-        NSRange d = [ll rangeOfString:decl];
-        if (d.location == NSNotFound) continue;
-        NSRange nl = [ll rangeOfString:@"\n" options:0 range:NSMakeRange(NSMaxRange(d), ll.length - NSMaxRange(d))];
-        const NSUInteger stop = (nl.location == NSNotFound) ? ll.length : nl.location;
-        NSRange dr = NSMakeRange(NSMaxRange(d), stop - NSMaxRange(d));
-        NSRange at = [ll rangeOfString:@"@" options:0 range:dr];
-        if (at.location == NSNotFound) continue;
-        NSRange after = NSMakeRange(NSMaxRange(at), stop - NSMaxRange(at));
-        NSRange comma = [ll rangeOfString:@"," options:0 range:after];
-        NSRange brace = [ll rangeOfString:@"}" options:0 range:after];
-        NSUInteger nameEnd = stop;
-        if (comma.location != NSNotFound) nameEnd = MIN(nameEnd, comma.location);
-        if (brace.location != NSNotFound) nameEnd = MIN(nameEnd, brace.location);
-        if (nameEnd <= after.location) continue;
-        *name = [ll substringWithRange:NSMakeRange(after.location, nameEnd - after.location)];
-        if ((*name).length >= 2 && [*name hasPrefix:@"\""] && [*name hasSuffix:@"\""])
-            *name = [*name substringWithRange:NSMakeRange(1, (*name).length - 2)];
+        char key[32]; const int kl = snprintf(key, sizeof key, "!air.%s = !{!", s.UTF8String);
+        const char *k = memmem(u, len, key, (size_t)kl);
+        if (!k) continue;
+        const char *rest = k + kl;
+        const char *close = memchr(rest, '}', (size_t)(end - rest));
+        if (!close) continue;
+        const char *nodeEnd = memchr(rest, ',', (size_t)(close - rest));
+        if (!nodeEnd) nodeEnd = close;
+        char decl[96]; const int dl = snprintf(decl, sizeof decl, "\n!%.*s = !{", (int)(nodeEnd - rest), rest);
+        if (dl <= 0 || dl >= (int)sizeof decl) continue;
+        const char *d = memmem(u, len, decl, (size_t)dl);
+        if (!d) continue;
+        const char *body = d + dl;
+        const char *stop = memchr(body, '\n', (size_t)(end - body));
+        if (!stop) stop = end;
+        const char *at = memchr(body, '@', (size_t)(stop - body));
+        if (!at) continue;
+        const char *after = at + 1, *nameEnd = stop;
+        const char *comma = memchr(after, ',', (size_t)(stop - after)), *brace = memchr(after, '}', (size_t)(stop - after));
+        if (comma && comma < nameEnd) nameEnd = comma;
+        if (brace && brace < nameEnd) nameEnd = brace;
+        if (nameEnd <= after) continue;
+        NSString *n = [[NSString alloc] initWithBytes:after length:(NSUInteger)(nameEnd - after) encoding:NSUTF8StringEncoding];
+        if (!n) continue;
+        if (n.length >= 2 && [n hasPrefix:@"\""] && [n hasSuffix:@"\""]) n = [n substringWithRange:NSMakeRange(1, n.length - 2)];
+        *name = n;
         *stage = s;
         return YES;
     }
     return NO;
+}
+
+// The lines of a module's text whose first byte is one of firsts, found in its UTF-8 bytes. The index scans below read only
+// `define`/`declare` lines (and `!` metadata lines); -enumerateLinesUsingBlock: makes an NSString of every line of every
+// module, which for the MPSNDArray library (4,470 modules) was most of a cold first MPS call (#699). A trailing \r is
+// dropped as -enumerateLinesUsingBlock: drops it; LLVM text has no other line separators outside escaped strings.
+static void nvmtl_lines_starting(NSString *ll, const char *firsts, void (^fn)(NSString *line, BOOL *stop))
+{
+    const char *u = ll.UTF8String;
+    if (!u) return;
+    const char *p = u, *const end = u + strlen(u);
+    BOOL stop = NO;
+    while (p < end && !stop) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        if (le > p && le[-1] == '\r') le--;
+        if (le > p && strchr(firsts, *p)) {
+            NSString *line = [[NSString alloc] initWithBytes:p length:(NSUInteger)(le - p) encoding:NSUTF8StringEncoding];
+            if (line) fn(line, &stop);
+        }
+        p = nl ? nl + 1 : end;
+    }
 }
 
 static NSArray<NSString *> *nvmtl_visible_of(NSString *ll)
@@ -1004,7 +1033,7 @@ static NSArray<NSString *> *nvmtl_visible_of(NSString *ll)
     NSMutableDictionary<NSString *, NSString *> *node = [NSMutableDictionary new];
     NSMutableSet<NSString *> *defined = [NSMutableSet new];
     NSMutableArray<NSString *> *ids = [NSMutableArray new];
-    [ll enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
+    nvmtl_lines_starting(ll, "d!", ^(NSString *line, BOOL *stop) {
         if ([line hasPrefix:@"define"]) {
             NSRange at = [line rangeOfString:@"@"];
             if (at.location == NSNotFound) return;
@@ -1037,7 +1066,7 @@ static NSArray<NSString *> *nvmtl_visible_of(NSString *ll)
         for (e = s; e < line.length; e++) { unichar c = [line characterAtIndex:e];
             if (q ? (c == '"') : (c == ',' || c == ')' || c == '}' || c == ' ')) break; }
         if (e > s) node[idn] = [line substringWithRange:NSMakeRange(s, e - s)];
-    }];
+    });
     NSMutableArray<NSString *> *out = [NSMutableArray new];
     for (NSString *i in ids) { NSString *nm = node[i]; if (nm && [defined containsObject:nm]) [out addObject:nm]; }
     return out;
@@ -1066,7 +1095,7 @@ static NSString *nvmtl_sym_at(NSString *line)
 static NSArray<NSString *> *nvmtl_exported_defs(NSString *ll)
 {
     NSMutableArray<NSString *> *out = [NSMutableArray new];
-    [ll enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
+    nvmtl_lines_starting(ll, "d", ^(NSString *line, BOOL *stop) {
         if (![line hasPrefix:@"define "]) return;
         NSRange at = [line rangeOfString:@"@"];
         if (at.location == NSNotFound) return;
@@ -1075,7 +1104,7 @@ static NSArray<NSString *> *nvmtl_exported_defs(NSString *ll)
             if ([head rangeOfString:k].location != NSNotFound) return;
         NSString *s = nvmtl_sym_at(line);
         if (s.length && ![s hasPrefix:@"air."] && ![s hasPrefix:@"llvm."]) [out addObject:s];
-    }];
+    });
     return out;
 }
 
@@ -1090,13 +1119,13 @@ NSArray<NSString *> *nvmtl_externs_uncached(NSDictionary<NSString *, NSString *>
         NSValue *key = [NSValue valueWithPointer:(__bridge const void *)ll];
         if ([seen containsObject:key]) continue;
         [seen addObject:key];
-        [ll enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
+        nvmtl_lines_starting(ll, "d", ^(NSString *line, BOOL *stop) {
             BOOL isDecl = [line hasPrefix:@"declare"];
             if (!isDecl && ![line hasPrefix:@"define"]) return;
             NSString *sym = nvmtl_sym_at(line);
             if (!sym.length || [sym hasPrefix:@"air."] || [sym hasPrefix:@"llvm."]) return;
             [(isDecl ? declared : defined) addObject:sym];
-        }];
+        });
     }
     [declared minusSet:defined];
     return declared.allObjects;
