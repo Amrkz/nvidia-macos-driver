@@ -1220,7 +1220,7 @@ static NSString *nvmtl_ca_shading_clamp(NSString *name, NSString *stage, NSStrin
     if (off || ![stage isEqualToString:@"fragment"] || ![name containsString:@"_shading_frag"] || ![ll containsString:@"!\"noise_texture\""]) return nil;
     static NSRegularExpression *re; static dispatch_once_t once;
     dispatch_once(&once, ^{ re = [NSRegularExpression regularExpressionWithPattern:
-        @"^(  (%[0-9]+) = shufflevector <3 x (float|half)> %[0-9]+, <3 x \\3> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 poison>\n)"
+        @"^(  (%[0-9]+) = shufflevector <3 x (float|half)> %[0-9]+, <3 x \\3> (?:poison|undef), <4 x i32> <i32 0, i32 1, i32 2, i32 poison>\n)"
          "  (%[0-9]+) = shufflevector <4 x \\3> \\2, <4 x \\3> (%[0-9]+), <4 x i32> <i32 0, i32 1, i32 2, i32 7>$"
         options:NSRegularExpressionAnchorsMatchLines error:nil]; });
     NSArray<NSTextCheckingResult *> *m = [re matchesInString:ll options:0 range:NSMakeRange(0, ll.length)];
