@@ -85,27 +85,39 @@ impl Emitter {
         ptr: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        let (LlType::Array(array_elem, array_len), LlType::Vector(vector_elem, vector_len)) =
-            (pointee, result_ty)
-        else {
+        let LlType::Vector(vector_elem, vector_len) = result_ty else {
             return Ok(false);
         };
-        if array_len != vector_len
-            || !is_scalar_storage_type(array_elem)
-            || !is_scalar_storage_type(vector_elem)
-        {
+        // The lanes come from a scalar array of the vector's length, or from a struct whose members are the lanes, one
+        // scalar each (a `struct { int a; int b; }` read as float2 after scalar replacement, Discord's path shader, #707).
+        // Every member has the lane's width, so the struct has no padding and its members sit where the lanes do.
+        let lane_types: Vec<LlType> = match pointee {
+            LlType::Array(array_elem, array_len) if array_len == vector_len => {
+                vec![(**array_elem).clone(); *array_len as usize]
+            }
+            LlType::Struct(fields) if fields.len() == *vector_len as usize => fields.clone(),
+            _ => return Ok(false),
+        };
+        if !is_scalar_storage_type(vector_elem) {
             return Ok(false);
         }
-        let elements_are_compatible = types_compatible(array_elem, vector_elem);
-        if !elements_are_compatible {
-            let (Some(array_elem_bits), Some(vector_elem_bits)) =
-                (bitcast_width(array_elem), bitcast_width(vector_elem))
-            else {
-                return Ok(false);
-            };
-            if array_elem_bits != vector_elem_bits {
+        let mut lane_compatible = Vec::with_capacity(lane_types.len());
+        for lane_ty in &lane_types {
+            if !is_scalar_storage_type(lane_ty) {
                 return Ok(false);
             }
+            let compatible = types_compatible(lane_ty, vector_elem);
+            if !compatible {
+                let (Some(lane_bits), Some(vector_elem_bits)) =
+                    (bitcast_width(lane_ty), bitcast_width(vector_elem))
+                else {
+                    return Ok(false);
+                };
+                if lane_bits != vector_elem_bits {
+                    return Ok(false);
+                }
+            }
+            lane_compatible.push(compatible);
         }
 
         let array_type = self.type_id(pointee)?;
@@ -116,15 +128,15 @@ impl Emitter {
             Some(loaded),
             vec![Operand::IdRef(ptr)],
         ));
-        let array_elem_type = self.type_id(array_elem)?;
         let vector_elem_type = self.type_id(vector_elem)?;
-        let elements_need_bitcast = !elements_are_compatible && array_elem_type != vector_elem_type;
         let mut lanes = Vec::with_capacity(*vector_len as usize);
         for lane in 0..*vector_len {
+            let lane_type = self.type_id(&lane_types[lane as usize])?;
+            let elements_need_bitcast = !lane_compatible[lane as usize] && lane_type != vector_elem_type;
             let value = self.fresh();
             instructions.push(Self::inst(
                 Op::CompositeExtract,
-                Some(array_elem_type),
+                Some(lane_type),
                 Some(value),
                 vec![Operand::IdRef(loaded), Operand::LiteralBit32(lane)],
             ));
