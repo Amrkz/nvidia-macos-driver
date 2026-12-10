@@ -1371,6 +1371,28 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (nvmtl_surface_pending_write(cb, r)) return;
     [t nvmtlSurfaceIn];
 }
+// WebKit hands every WebGL frame a brand-new IOSurface, and ANGLE's last pass into it loads (a blit). Nobody has written
+// such a surface: no CPU lock has moved its seed, no process has stamped its VRAM or marked it busy, and this wrapper has
+// neither read nor written it. Its contents are the zeros it was allocated with, so the pass clears to zero on the GPU
+// instead of uploading 6 MB of zeros and waiting for that upload (2 ms of every frame of a 1920x850 canvas in Safari).
+// On by default in WebKit's processes only: elsewhere a producer that fills a surface without locking it (seed still 0)
+// cannot be ruled out. NVMTL_FRESH_SURFACE_CLEAR=0/1 forces it.
+#include "nvmtl_schedule_policy.h"
+static BOOL nvmtl_surface_zero_load(NVMTLCommandBuffer *cb, NVMTLTexture *t, MTLRenderPassColorAttachmentDescriptor *ca) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_FRESH_SURFACE_CLEAR");
+        on = (e && (e[0] == '0' || e[0] == '1') && !e[1]) ? e[0] - '0' : nvmtl_schedule_is_webkit(getprogname()); }
+    if (!on || !t) return NO;
+    NVMTLTexture *r = t->_parent ? t->_parent : t;
+    if (!r->_surf || r->_surfSynced || r->_clientWritten || t->_y422Surf || r->_y422Surf) return NO;
+    if (ca.level || ca.slice || ca.depthPlane || t->_baseLevel || t->_baseSlice) return NO;
+    if (r->_i.mtl_type != MTLTextureType2D || r->_i.mips != 1 || r->_i.layers != 1 || r->_i.samples > 1) return NO;
+    if (IOSurfaceGetPlaneCount(r->_surf) > 1) return NO;
+    if ((cb && [cb->_surfOverwrites containsObject:r]) || nvmtl_surface_pending_write(cb, r)) return NO;
+    if (IOSurfaceGetSeed(r->_surf) || nvmtl_vram_tag_exists(r->_surf, r->_plane) || nvmtl_busy_read(r->_surf, r->_plane, NULL)) return NO;
+    static unsigned n; if (n++ < 4 || n % 5000 == 0) nvlog("fresh surface %u (%ux%u): its first pass clears to zero instead of uploading the zeros (#%u)", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, n);
+    return YES;
+}
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
 static int nvmtl_noseed(void) { static uint64_t next; static int on; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (now >= next) { next = now + 250000000ull; int was = on; on = access(NVMTL_DEVTMP("/tmp/nvmtl-noseed"), F_OK) == 0;
@@ -1724,7 +1746,8 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
     }
 }
-- (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
+- (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO deferMark:NO]; }
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied { return [self nvmtlSurfaceOutDirtied:dirtied deferMark:NO]; }
 // A re-mark after the commit's (nvmtlSurfaceOutDirtied:) that found the accelerator lock taken is retried here, off the
 // completion thread: a CPU lock that paged the surface off between the commit's two marks would otherwise leave its
 // unfinished copy current until the surface is drawn again. Each retry is again a try that never waits for the lock,
@@ -1754,15 +1777,21 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
 // lock is free: a page-off waiting for another surface's pending GPU write holds that lock until the write is released,
 // by the same completion thread that would be blocked here. Taken, the commit's mark stands and the re-mark is retried
 // off this thread (nvmtl_surface_remark_later).
-- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+// deferMark: nothing marked the surface at commit, and the caller hands it to a GPU reader (WebKit's WebGL frame, read by
+// WindowServer from the shared VRAM once its tag is current). The kernel mark only tells a CPU lock to page the VRAM off,
+// and it takes the accelerator lock, which the display pipe holds while it pages a frame off (3 ms of every WebGL frame in
+// Safari went to waiting for it). So it is tried, and when the lock is taken the tag is stamped now and the mark follows
+// off this thread (nvmtl_surface_remark_later). A CPU lock in between reads the surface's previous CPU contents.
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied deferMark:(BOOL)deferMark {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return YES;
     @synchronized (nvmtl_surface_sync(r)) {
     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)r->_vramOn,
             (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000));
-    const int marked = !r->_vramOn ? -1 : dirtied ? nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane)
-                                                   : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
+    const int marked = !r->_vramOn ? -1 : (dirtied || deferMark) ? nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane)
+                                                                  : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
+    if (deferMark && !dirtied && marked > 0) dirtied = YES;   // the lock was taken: stamp the tag now, mark later
     if (r->_vramOn && (dirtied || !marked)) {
         uint32_t seed = IOSurfaceGetSeed(r->_surf);
         r->_surfSeed = seed; r->_surfSynced = YES;
@@ -3759,7 +3788,7 @@ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_res
 - (void)nvmtlDumpBoundFragmentBuffers;
 @end
 
-@interface NVMTLRenderCommandEncoder () { @public BOOL _hzFull; uint32_t _hzAttSkip; } @end   // NVMTL_HAZARD: keeps render passes; untracked attachments
+@interface NVMTLRenderCommandEncoder () { @public BOOL _hzFull, _zeroLoad0; uint32_t _hzAttSkip; } @end   // NVMTL_HAZARD: keeps render passes; untracked attachments
 // Metal does not order an untracked resource between encoders (nvmtl_hazard.h); NVMTL_HAZARD_HEAPS=all tracks everything.
 static int nvmtl_hz_untracked_res(id r) {
     return nvmtl_hz_mode() > 0 && !nvmtl_hz_heaps_all() && [r respondsToSelector:@selector(hazardTrackingMode)] &&
@@ -4250,9 +4279,11 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if (_pass.col_level[i]) (t->_parent ?: t)->_mipsWritten = YES;
         _pass.colfmt[i] = tvk;
         MTLClearColor cc = ca.clearColor;   // an A8 target keeps Metal's alpha in its red lane, its clear too
+        const BOOL zeroLoad = !i && _zeroLoad0;   // a never-written surface: loading it is clearing to zero (nvmtl_surface_zero_load)
+        if (zeroLoad) cc = MTLClearColorMake(0, 0, 0, 0);
         _pass.clear[i][0] = ta8 ? (float)cc.alpha : (float)cc.red; _pass.clear[i][1] = (float)cc.green; _pass.clear[i][2] = (float)cc.blue; _pass.clear[i][3] = (float)cc.alpha;
         if (ta8 == 2) { _pass.clear[i][0] = (float)cc.alpha; _pass.clear[i][1] = (float)cc.red; _pass.clear[i][2] = (float)cc.green; _pass.clear[i][3] = (float)cc.blue; }   // ARGB8 stored as RGBA8
-        if (nvmtl_load_keeps(ca.loadAction)) load |= NVMTL_LOAD_COLOUR(i);
+        if (nvmtl_load_keeps(ca.loadAction) && !zeroLoad) load |= NVMTL_LOAD_COLOUR(i);
         if (cw < w) w = cw;
         if (ch < h) h = ch;
         any = YES;
@@ -7609,6 +7640,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
             d.colorAttachments[0].clearColor.blue, d.colorAttachments[0].clearColor.alpha, d.depthAttachment.texture != nil);
         if (sr->_surf) {
             if (d.colorAttachments[0].loadAction == MTLLoadActionClear) nvmtl_surface_overwrite_recorded(self, sr);
+            else if (nvmtl_surface_zero_load(self, e->_target, d.colorAttachments[0])) { e->_zeroLoad0 = YES; nvmtl_surface_overwrite_recorded(self, sr); }
             else nvmtl_surface_in_for_cb(self, sr);
             nvmtl_surf_dirty(self, sr); } }
     const float defaultBlend[4] = { 0, 0, 0, 0 };
@@ -7624,6 +7656,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     MTLClearColor cc = d.colorAttachments[0].clearColor;
     BOOL ca8 = d.colorAttachments[0].texture && d.colorAttachments[0].texture.pixelFormat == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
     e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
+    if (e->_zeroLoad0) e->_clear[0] = e->_clear[1] = e->_clear[2] = e->_clear[3] = 0;
     if (![e nvmtlBuildPass:d]) e->_refused = YES;
     return e;
 }
