@@ -1204,10 +1204,53 @@ static void nvmtl_translate_failure_note(NSString *key, NSString *why) {
     @synchronized([NSProcessInfo processInfo]) { if (!gTranslateFailures) gTranslateFailures = [NSMutableDictionary new]; gTranslateFailures[key] = why; }
 }
 
+// Core Animation's gradient shaders (QuartzCore's radial_, radial_complex_ and conic_shading_frag_*, which Core Graphics'
+// accelerated contexts draw gradients with) read premultiplied colour from the gradient ramp, add dither noise to its rgb
+// and leave alpha alone. Where a channel equals alpha (a white gradient) the dithered channel can land one step above
+// alpha, and blending several such gradients makes it two. Premultiplied colour above alpha is out of range. WebKit's
+// unpremultiply for texImage2D(canvas) turns it into a value above 255 and converts that to a byte without clamping,
+// which wraps to 0 on x86 (the same conversion saturates on ARM, which would hide it on Apple silicon; not checked there): yellow specks where a
+// canvas gradient is handed to WebGL in Safari. The rewrite clamps the dithered rgb to the ramp's alpha just before the
+// shader assembles its output; a ramp channel that is itself above alpha (an extended-range colour) is the bound for
+// that channel instead, so the rewrite never lowers a colour the ramp already had. It is applied only to a fragment function with those names, a noise_texture argument and
+// exactly one place of exactly that shape; anything else is translated as it is. NVMTL_NO_SHADING_CLAMP=1 turns it off.
+static NSString *nvmtl_ca_shading_clamp(NSString *name, NSString *stage, NSString *ll) {
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("NVMTL_NO_SHADING_CLAMP"); off = e && e[0] == '1'; }
+    if (off || ![stage isEqualToString:@"fragment"] || ![name containsString:@"_shading_frag"] || ![ll containsString:@"!\"noise_texture\""]) return nil;
+    static NSRegularExpression *re; static dispatch_once_t once;
+    dispatch_once(&once, ^{ re = [NSRegularExpression regularExpressionWithPattern:
+        @"^(  (%[0-9]+) = shufflevector <3 x (float|half)> %[0-9]+, <3 x \\3> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 poison>\n)"
+         "  (%[0-9]+) = shufflevector <4 x \\3> \\2, <4 x \\3> (%[0-9]+), <4 x i32> <i32 0, i32 1, i32 2, i32 7>$"
+        options:NSRegularExpressionAnchorsMatchLines error:nil]; });
+    NSArray<NSTextCheckingResult *> *m = [re matchesInString:ll options:0 range:NSMakeRange(0, ll.length)];
+    if (m.count != 1 || [ll containsString:@"%nvmtl.clamp"]) {
+        nvlog("library: %s looks like a Core Animation gradient shader but has %lu dither site(s) of the known shape - translated unchanged", name.UTF8String, (unsigned long)m.count);
+        return nil;
+    }
+    NSString *widen = [ll substringWithRange:[m[0] rangeAtIndex:1]], *rgb = [ll substringWithRange:[m[0] rangeAtIndex:2]], *ty = [ll substringWithRange:[m[0] rangeAtIndex:3]];
+    NSString *out = [ll substringWithRange:[m[0] rangeAtIndex:4]], *ramp = [ll substringWithRange:[m[0] rangeAtIndex:5]];
+    NSString *with = [NSString stringWithFormat:@"%@"
+        "  %%nvmtl.clamp.a = shufflevector <4 x %@> %@, <4 x %@> poison, <4 x i32> <i32 3, i32 3, i32 3, i32 3>\n"
+        "  %%nvmtl.clamp.over = fcmp fast ogt <4 x %@> %@, %%nvmtl.clamp.a\n"
+        "  %%nvmtl.clamp.top = select <4 x i1> %%nvmtl.clamp.over, <4 x %@> %@, <4 x %@> %%nvmtl.clamp.a\n"
+        "  %%nvmtl.clamp.lt = fcmp fast olt <4 x %@> %@, %%nvmtl.clamp.top\n"
+        "  %%nvmtl.clamp = select <4 x i1> %%nvmtl.clamp.lt, <4 x %@> %@, <4 x %@> %%nvmtl.clamp.top\n"
+        "  %@ = shufflevector <4 x %@> %%nvmtl.clamp, <4 x %@> %@, <4 x i32> <i32 0, i32 1, i32 2, i32 7>",
+        widen, ty, ramp, ty, ty, ramp, ty, ramp, ty, ty, rgb, ty, rgb, ty, out, ty, ty, ramp];
+    static unsigned n; if (n++ < 8) nvlog("library: %s - Core Animation gradient shader: dithered rgb clamped to alpha (NVMTL_NO_SHADING_CLAMP=1 turns this off)", name.UTF8String);
+    return [ll stringByReplacingCharactersInRange:m[0].range withString:with];
+}
+
 NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, NSString *name, NSString **error) {
     if (!air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
     if (air.length >= 20 && *(const uint32_t *)air.bytes == 0x07230203u) return air;
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        { NSString *clamped = name ? nvmtl_ca_shading_clamp(name, stage, ll) : nil;
+          if (clamped) {   // different SPIR-V from the same AIR: its own cache entry
+              ll = clamped;
+              NSMutableData *keyed = [air mutableCopy]; [keyed appendBytes:"nvmtl-shading-clamp-2" length:21]; air = keyed;
+          } }
         NSString *spvp = nvmtl_spvcache_path(air, stage);
         NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil : nvmtl_cache_read(spvp);
         int hit = spvData.length >= 20 && *(const uint32_t *)spvData.bytes == 0x07230203u;
