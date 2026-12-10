@@ -306,6 +306,10 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLFunction () { @public id _sassKernel; } @end
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
+// The newest committed command buffer of this queue that reports "scheduled" only after its surface writes are published,
+// and, on each command buffer, the one that was newest when it was committed (nvmtl_schedule_wait_follows_queue).
+@interface NVMTLCommandQueue () { @public NVMTLCommandBuffer *_publishFirstTail; } @end
+@interface NVMTLCommandBuffer () { @public NVMTLCommandBuffer *_publishFirstPrev; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
 @interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
 @interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end

@@ -23,5 +23,9 @@ int main(void)
     ARM("a setting that is not a single digit 0..3 is ignored, not turned into a mode no path knows",
         nvmtl_schedule_after_mode("x", "WindowServer") == 3 && nvmtl_schedule_after_mode("7", "WindowServer") == 3 &&
         nvmtl_schedule_after_mode("12", "Google Chrome") == 1);
+    ARM("a wait for scheduled follows the queue only in WebKit's processes, and only in mode 1",
+        nvmtl_schedule_wait_follows_queue(1, "com.apple.WebKit.GPU") && !nvmtl_schedule_wait_follows_queue(3, "com.apple.WebKit.GPU") &&
+        !nvmtl_schedule_wait_follows_queue(0, "com.apple.WebKit.GPU") && !nvmtl_schedule_wait_follows_queue(1, "Google Chrome Helper (GPU)") &&
+        !nvmtl_schedule_wait_follows_queue(1, "WindowServer") && !nvmtl_schedule_wait_follows_queue(1, NULL));
     return fails ? 1 : 0;
 }

@@ -7891,6 +7891,18 @@ static BOOL nvmtl_sched_waits_completion(NVMTLCommandBuffer *cb, NSString *label
         [_completionCondition lock]; const BOOL committed = _cbstatus >= MTLCommandBufferStatusCommitted; [_completionCondition unlock];
         if (committed) { [self waitUntilCompleted]; return; }
     }
+    // WebKit waits on a buffer committed after the one that draws the frame (nvmtl_schedule_wait_follows_queue): wait for
+    // the earlier publish-first buffers of the queue too. Each lets go of its link when it finishes.
+    NVMTLCommandBuffer *prev = nil;
+    @synchronized ([NVMTLCommandBuffer class]) { prev = _publishFirstPrev; }
+    while (prev) {
+        [prev->_completionCondition lock];
+        while (!prev->_wasScheduled && !prev->_executionDone) [prev->_completionCondition wait];
+        [prev->_completionCondition unlock];
+        NVMTLCommandBuffer *next = nil;
+        @synchronized ([NVMTLCommandBuffer class]) { next = prev->_publishFirstPrev; }
+        prev = next;
+    }
     _nWait++; [_completionCondition lock];
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
     [_completionCondition unlock];

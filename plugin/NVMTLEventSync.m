@@ -356,6 +356,16 @@ static int nvmtl_skip_empty_on(void) {
     return on;
 }
 
+static int nvmtl_schedule_after(void) {
+    static int after = -1;
+    if (after < 0) after = nvmtl_schedule_after_mode(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname());
+    return after;
+}
+static BOOL nvmtl_schedule_follows_queue(void) {
+    static int on = -1;
+    if (on < 0) on = nvmtl_schedule_wait_follows_queue(nvmtl_schedule_after(), getprogname());
+    return on;
+}
 @implementation NVMTLCommandBuffer (EventSubmission)
 - (void)nvmtlReserveQueue {
     if (_reservation) return;
@@ -389,8 +399,7 @@ static int nvmtl_skip_empty_on(void) {
     // NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=3 does it only for two-plane surfaces written through private images (the
     // NV12 surfaces WindowServer draws captured frames into, so it costs nothing without capture), =2 for every private one,
     // =1 for every surface write, =0 for none.
-    static int after = -1;
-    if (after < 0) after = nvmtl_schedule_after_mode(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname());
+    const int after = nvmtl_schedule_after();
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) {
         if (s == drawable || !after) continue;
@@ -535,7 +544,10 @@ static int nvmtl_skip_empty_on(void) {
     _cbError = error; _cbstatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
     _executionDone = YES;
     [_completionCondition unlock];
-    @synchronized ([NVMTLCommandBuffer class]) { [_parts removeAllObjects]; }
+    @synchronized ([NVMTLCommandBuffer class]) {
+        [_parts removeAllObjects];
+        _publishFirstPrev = nil; if (_queue && _queue->_publishFirstTail == self) _queue->_publishFirstTail = nil;
+    }
     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
     // buffers it filled, and any resources still listed on it. Apple's command buffers do the same. An app's
     // autorelease pool can keep thousands of finished command buffers alive during a long loop (Geekbench 7 does),
@@ -833,6 +845,12 @@ static void nvmtl_gsub_ahead_pass1(void) {
         nvmtl_surface_register_writes(self);
         nvmtl_busy_mark_commit(self);
         for (NVMTLSubmissionPart *part in _parts) if ([part isKindOfClass:[NVMTLSubmissionPart class]] && part->surfaces.count) { _writesSurface = YES; break; }
+        if (_queue && nvmtl_schedule_follows_queue()) {
+            // -waitUntilScheduled on this buffer also waits for the publish-first buffer committed before it
+            NVMTLCommandBuffer *tail = _queue->_publishFirstTail;
+            if (tail != self) _publishFirstPrev = tail;
+            if (_scheduleAfterPublish) _queue->_publishFirstTail = self;
+        }
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
         nvmtl_pump_buffers();

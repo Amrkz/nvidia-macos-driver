@@ -27,4 +27,12 @@ static inline int nvmtl_schedule_after_mode(const char *setting, const char *pro
     if (setting && setting[0] >= '0' && setting[0] <= '3' && !setting[1]) return setting[0] - '0';
     return nvmtl_schedule_is_chromium_family(process) || nvmtl_schedule_is_webkit(process) ? 1 : 3;
 }
+/* WebKit does not wait on the command buffer that draws the frame: ANGLE flushes that one, then WebKit waits until a
+   later, empty one on the same queue is scheduled, and hands the surface over. Apple's queue is serial, so that wait
+   covers the frame; ours reported the later buffer scheduled while the frame was still being drawn. In WebKit's
+   processes a wait for "scheduled" therefore also waits for the earlier publish-first buffers of its queue. */
+static inline int nvmtl_schedule_wait_follows_queue(int mode, const char *process)
+{
+    return mode == 1 && nvmtl_schedule_is_webkit(process);
+}
 #endif
